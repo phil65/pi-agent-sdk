@@ -246,3 +246,4 @@ async def test_stop_awaits_stderr_task():
     client._stderr_task = stderr_task
     await client.stop()
     assert stderr_task.done()
+    assert client._stderr_task is None
