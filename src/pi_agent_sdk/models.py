@@ -182,6 +182,25 @@ class Usage(PiBaseModel):
 # =============================================================================
 
 
+class ConstrainedSamplingJsonSchema(PiBaseModel):
+    """Constrain the tool call's arguments to its JSON Schema."""
+
+    type: Literal["json_schema"] = "json_schema"
+    strict: Literal["prefer", "require"]
+
+
+class ConstrainedSamplingGrammar(PiBaseModel):
+    """Constrain the tool call's arguments to a grammar (provider-specific encodings)."""
+
+    type: Literal["grammar"] = "grammar"
+    variants: dict[str, Any]
+
+
+ConstrainedSampling = Annotated[
+    ConstrainedSamplingJsonSchema | ConstrainedSamplingGrammar, Discriminator("type")
+]
+
+
 class Tool(PiBaseModel):
     """Tool definition."""
 
@@ -189,6 +208,8 @@ class Tool(PiBaseModel):
     description: str
     parameters: dict[str, Any]
     """JSON Schema (TypeBox TSchema)."""
+    constrained_sampling: Literal[False] | ConstrainedSampling | None = None
+    """How the provider constrains the arguments (False: not at all)."""
 
 
 class ToolReference(PiBaseModel):

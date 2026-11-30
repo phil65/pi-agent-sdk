@@ -247,3 +247,42 @@ async def test_stop_awaits_stderr_task():
     await client.stop()
     assert stderr_task.done()
     assert client._stderr_task is None
+
+
+SYSTEM = {
+    "role": "system",
+    "content": "",
+    "sections": {"preamble": "You are a coding assistant."},
+    "toolsAdded": [
+        {
+            "name": "read",
+            "description": "Read file contents",
+            "parameters": {"type": "object"},
+            "constrainedSampling": {"type": "json_schema", "strict": "prefer"},
+        },
+        {"name": "bash", "description": "Run", "parameters": {}, "constrainedSampling": False},
+    ],
+    "timestamp": 1,
+}
+
+
+def test_agent_end_with_the_system_message_and_its_tools_validates():
+    """Pi 1.7 ends a run with the system message first, its tools constrained (live record)."""
+    event = AgentSessionEventAdapter.validate_python({
+        "type": "agent_end",
+        "messages": [SYSTEM, ASSISTANT],
+        "willRetry": False,
+    })
+    assert isinstance(event, AgentEndEvent)
+    tools = event.messages[0].tools_added
+    assert tools is not None
+    assert tools[0].constrained_sampling is not None
+    assert tools[1].constrained_sampling is False
+
+
+def test_an_event_the_models_reject_is_reported(caplog: pytest.LogCaptureFixture):
+    client = RpcClient()
+    with caplog.at_level("WARNING"):
+        client._handle_line('{"type": "agent_end", "messages": "not a list"}')
+    assert "Dropped a pi event" in caplog.text
+    assert "agent_end" in caplog.text

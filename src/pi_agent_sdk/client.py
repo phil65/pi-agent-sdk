@@ -13,6 +13,7 @@ import logging
 from typing import TYPE_CHECKING, Any, Literal, Self
 
 import anyenv
+from pydantic import ValidationError
 
 from pi_agent_sdk.models import (
     AgentMessageAdapter,
@@ -529,8 +530,14 @@ class RpcClient:
         # Otherwise it's an event — validate into typed model and notify listeners
         try:
             event = AgentSessionEventAdapter.validate_python(data)
-        except Exception:  # noqa: BLE001
-            logger.debug("Could not validate event: %s", data.get("type"))
+        except ValidationError as e:
+            # A newer pi than these models know: say so, a dropped event can hang a waiter
+            problems = "; ".join(
+                f"{'.'.join(map(str, err['loc']))}: {err['msg']}" for err in e.errors()[:3]
+            )
+            logger.warning(
+                "Dropped a pi event these models don't accept: %s (%s)", data.get("type"), problems
+            )
             return
 
         for listener in list(self._event_listeners):  # listeners may unsubscribe

@@ -24,7 +24,7 @@ protocol code). Write "unpinned (tracks latest)" if no version is targeted.
 
 | Spec | URL | Targets | Code | Update check |
 |---|---|---|---|---|
-| pi RPC mode | https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/rpc.md | unpinned (tracks latest); last synced with pi 1.7.0 on 2026-11-30 | `src/pi_agent_sdk/models.py`, `src/pi_agent_sdk/client.py` | upstream `packages/coding-agent/src/modes/rpc/rpc-types.ts`, `rpc-client.ts`, `docs/json.md`, `docs/rpc-commands.md`; https://github.com/earendil-works/pi/releases |
+| pi RPC mode | https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/rpc.md | unpinned (tracks latest); last synced with pi 1.7.0 on 2026-11-30 (incl. a live run) | `src/pi_agent_sdk/models.py`, `src/pi_agent_sdk/client.py` | upstream `packages/coding-agent/src/modes/rpc/rpc-types.ts`, `rpc-client.ts`, `docs/json.md`, `docs/rpc-commands.md`; https://github.com/earendil-works/pi/releases |
 
 ## Syncing with upstream
 
@@ -40,6 +40,10 @@ Upstream: https://github.com/earendil-works/pi (formerly `badlogic/pi-mono`), np
    `get_available_models`, ...) with strict models: import pytest first, so `extra="forbid"`.
    `bunx --bun @earendil-works/pi-coding-agent@<version> --mode rpc --no-session` runs a given
    version without installing it.
+   Then one short real prompt (`prompt_and_wait("Reply with exactly: pong")`, a fraction of a
+   cent on the configured model): only a run emits the streamed events (`message_update`,
+   `agent_end` with the system message and its tools, `agent_settled`). Every event type you
+   expect must arrive: the client drops events its models reject (with a warning).
 4. Update the Specs row above.
 
 ## Pitfalls
