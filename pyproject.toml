@@ -2,7 +2,7 @@
 
 [project]
 name = "pi-agent-sdk"
-version = "0.1.0"
+version = "0.1.1"
 description = "Unofficial async Python client for the pi coding agent's RPC mode"
 readme = "README.md"
 requires-python = ">=3.14"
