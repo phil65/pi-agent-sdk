@@ -1,12 +1,11 @@
 """The client against a fake `pi --mode rpc` speaking the pi 1.7 wire format."""
 
-import asyncio
 import sys
 import textwrap
 
 import pytest
 
-from pi_agent_sdk.client import RpcClient, RpcClientOptions
+from pi_agent_sdk.client import RpcClient, RpcClientOptions, RpcError
 from pi_agent_sdk.models import (
     AgentEndEvent,
     AgentSessionEventAdapter,
@@ -230,23 +229,78 @@ def test_session_events_validate(record):
     assert AgentSessionEventAdapter.validate_python(record).type == record["type"]
 
 
-async def test_stop_awaits_stderr_task():
-    """``stop()`` cancels and awaits the stderr reader too."""
-    client = RpcClient()
-    process = await asyncio.create_subprocess_exec(
-        sys.executable,
-        "-c",
-        "import time; time.sleep(30)",
-        stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
+async def test_stop_closes_channel_and_preserves_stderr(tmp_path):
+    """``stop()`` terminates the subprocess, finishes the reader task, and keeps stderr."""
+    script = tmp_path / "sleeper"
+    script.write_text(
+        f"#!{sys.executable}\n"
+        "import sys, time\n"
+        "sys.stderr.write('boot diagnostic\\n')\n"
+        "sys.stderr.flush()\n"
+        "time.sleep(30)\n"
     )
-    client._process = process
-    stderr_task = asyncio.create_task(client._read_stderr())
-    client._stderr_task = stderr_task
+    script.chmod(0o755)
+    client = RpcClient(RpcClientOptions(cli_path=str(script)))
+    await client.start()
+    reader_task = client._reader_task
+    assert reader_task is not None
+    assert client._channel is not None
     await client.stop()
-    assert stderr_task.done()
-    assert client._stderr_task is None
+    assert reader_task.done()
+    assert client._reader_task is None
+    assert client._channel is None
+    assert "boot diagnostic" in client.stderr
+
+
+async def test_start_raises_on_immediate_exit_with_stderr(tmp_path):
+    """Immediate process exit during ``start()`` raises RuntimeError with stderr and cleans up."""
+    script = tmp_path / "crasher"
+    script.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "sys.stderr.write('boom on boot\\n')\n"
+        "sys.stderr.flush()\n"
+        "sys.exit(2)\n"
+    )
+    script.chmod(0o755)
+    client = RpcClient(RpcClientOptions(cli_path=str(script)))
+    with pytest.raises(RuntimeError, match=r"code 2.*boom on boot"):
+        await client.start()
+    assert client._channel is None
+    assert client._reader_task is None
+
+
+async def test_non_json_noise_and_large_frames(tmp_path):
+    """Non-JSON stdout lines are skipped and frames larger than 64 KiB decode cleanly."""
+    script = tmp_path / "noisy_pi"
+    big_text = "x" * 100_000
+    script.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        "sys.stdout.write('banner: not json\\n')\n"
+        "sys.stdout.flush()\n"
+        "for line in sys.stdin:\n"
+        "    cmd = json.loads(line)\n"
+        "    sys.stdout.write('noise before reply\\n')\n"
+        "    reply = {\n"
+        "        'id': cmd['id'],\n"
+        "        'type': 'response',\n"
+        "        'command': cmd['type'],\n"
+        "        'success': True,\n"
+        f"        'data': {{'text': {big_text!r}}},\n"
+        "    }\n"
+        "    sys.stdout.write(json.dumps(reply) + '\\n')\n"
+        "    sys.stdout.flush()\n"
+    )
+    script.chmod(0o755)
+    async with RpcClient(RpcClientOptions(cli_path=str(script))) as client:
+        assert await client.get_last_assistant_text() == big_text
+
+
+async def test_rpc_error_response(client: RpcClient):
+    """Error responses raise ``RpcError``."""
+    with pytest.raises(RpcError, match="unknown get_state"):
+        await client.get_state()
 
 
 SYSTEM = {
@@ -283,6 +337,6 @@ def test_agent_end_with_the_system_message_and_its_tools_validates():
 def test_an_event_the_models_reject_is_reported(caplog: pytest.LogCaptureFixture):
     client = RpcClient()
     with caplog.at_level("WARNING"):
-        client._handle_line('{"type": "agent_end", "messages": "not a list"}')
+        client._handle_frame(b'{"type": "agent_end", "messages": "not a list"}')
     assert "Dropped a pi event" in caplog.text
     assert "agent_end" in caplog.text

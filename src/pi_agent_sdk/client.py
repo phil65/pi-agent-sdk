@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, Literal, Self
 
 import anyenv
 from pydantic import ValidationError
+from stdiorpc import ChannelClosedError, Framing, StdioChannel
 
 from pi_agent_sdk.models import (
     AgentMessageAdapter,
@@ -91,13 +92,12 @@ class RpcClient:
 
     def __init__(self, options: RpcClientOptions | None = None) -> None:
         self._options = options or RpcClientOptions()
-        self._process: asyncio.subprocess.Process | None = None
+        self._channel: StdioChannel | None = None
         self._event_listeners: list[EventListener] = []
         self._pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self._request_id = 0
         self._stderr = ""
         self._reader_task: asyncio.Task[None] | None = None
-        self._stderr_task: asyncio.Task[None] | None = None
 
     # =========================================================================
     # Lifecycle
@@ -105,7 +105,7 @@ class RpcClient:
 
     async def start(self) -> None:
         """Start the RPC agent process."""
-        if self._process is not None:
+        if self._channel is not None:
             raise RuntimeError("Client already started")
 
         cmd_args = [self._options.cli_path, "--mode", "rpc"]
@@ -115,58 +115,50 @@ class RpcClient:
             cmd_args.extend(["--model", self._options.model])
         cmd_args.extend(self._options.args)
 
-        import os
-
-        env = {**os.environ, **(self._options.env or {})}
-
-        self._process = await asyncio.create_subprocess_exec(
-            *cmd_args,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
+        self._stderr = ""
+        self._channel = StdioChannel.spawn(
+            cmd_args,
             cwd=self._options.cwd,
-            env=env,
+            env=self._options.env,
+            framing=Framing.NDJSON,
+            skip_non_json=True,
+            on_skipped=self._on_skipped,
         )
-        # Start background tasks for reading stdout and stderr
+        # Start background task for reading JSONL frames from stdout
         self._reader_task = asyncio.create_task(self._read_stdout())
-        self._stderr_task = asyncio.create_task(self._read_stderr())
         # Brief wait to detect immediate exit
         await asyncio.sleep(0.1)
-        if self._process.returncode is not None:
-            msg = (
-                f"Agent process exited immediately with code {self._process.returncode}. "
-                f"Stderr: {self._stderr}"
-            )
+        if self._channel.returncode is not None:
+            returncode = self._channel.returncode
+            await self.stop()
+            msg = f"Agent process exited immediately with code {returncode}. Stderr: {self.stderr}"
             raise RuntimeError(msg)
 
     async def stop(self) -> None:
         """Stop the RPC agent process."""
-        if self._process is None:
+        channel = self._channel
+        if channel is None:
             return
+        self._channel = None
 
-        self._process.terminate()
-        try:
-            await asyncio.wait_for(self._process.wait(), timeout=1.0)
-        except TimeoutError:
-            self._process.kill()
-            await self._process.wait()
-
-        for task in (self._reader_task, self._stderr_task):
-            if task is not None and not task.done():
-                task.cancel()
-            if task is not None:
-                with contextlib.suppress(asyncio.CancelledError):
-                    await task
-
-        self._process = None
+        reader_task = self._reader_task
         self._reader_task = None
-        self._stderr_task = None
 
-        # Reject all pending requests
-        for fut in self._pending.values():
-            if not fut.done():
-                fut.set_exception(RpcError("Client stopped"))
-        self._pending.clear()
+        try:
+            await channel.close(graceful_timeout=1.0, terminate_timeout=1.0)
+        finally:
+            self._stderr = "\n".join(channel.stderr_tail)
+            if reader_task is not None:
+                if not reader_task.done():
+                    reader_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await reader_task
+
+            # Reject all pending requests
+            for fut in self._pending.values():
+                if not fut.done():
+                    fut.set_exception(RpcError("Client stopped"))
+            self._pending.clear()
 
     async def __aenter__(self) -> Self:
         await self.start()
@@ -192,6 +184,8 @@ class RpcClient:
     @property
     def stderr(self) -> str:
         """Collected stderr output (useful for debugging)."""
+        if self._channel is not None:
+            return "\n".join(self._channel.stderr_tail)
         return self._stderr
 
     # =========================================================================
@@ -426,7 +420,7 @@ class RpcClient:
             await asyncio.wait_for(fut, timeout=timeout)
         except TimeoutError:
             raise TimeoutError(
-                f"Timeout waiting for agent to become idle. Stderr: {self._stderr}"
+                f"Timeout waiting for agent to become idle. Stderr: {self.stderr}"
             ) from None
         finally:
             unsub()
@@ -450,7 +444,7 @@ class RpcClient:
         try:
             await asyncio.wait_for(asyncio.shield(fut), timeout=timeout)
         except TimeoutError:
-            raise TimeoutError(f"Timeout collecting events. Stderr: {self._stderr}") from None
+            raise TimeoutError(f"Timeout collecting events. Stderr: {self.stderr}") from None
         finally:
             unsub()
         return events
@@ -482,61 +476,66 @@ class RpcClient:
     # Internal
     # =========================================================================
 
+    @staticmethod
+    def _on_skipped(reason: str, preview: bytes) -> None:
+        logger.debug(
+            "Ignoring non-JSON line (%s): %s",
+            reason,
+            preview.decode(errors="replace")[:200],
+        )
+
     async def _read_stdout(self) -> None:
-        """Background task: read JSONL lines from stdout and dispatch."""
-        assert self._process
-        assert self._process.stdout
-        reader = self._process.stdout
-        # Strict JSONL framing: split only on LF (records can be far larger than
-        # StreamReader.readline's 64 KiB limit, e.g. get_available_models).
-        buffer = bytearray()
-        while chunk := await reader.read(1 << 16):
-            buffer += chunk
-            start = 0
-            while (end := buffer.find(b"\n", start)) != -1:
-                self._handle_line(buffer[start:end].decode(errors="replace").strip())
-                start = end + 1
-            del buffer[:start]
-        if buffer:
-            self._handle_line(buffer.decode(errors="replace").strip())
-
-    async def _read_stderr(self) -> None:
-        """Background task: accumulate stderr for debugging."""
-        assert self._process
-        assert self._process.stderr
-        reader = self._process.stderr
-        while True:
-            chunk = await reader.read(4096)
-            if not chunk:
-                break
-            self._stderr += chunk.decode(errors="replace")
-
-    def _handle_line(self, line: str) -> None:
-        if not line:
+        """Background task: read JSONL frames from stdout and dispatch."""
+        channel = self._channel
+        if channel is None:
             return
+        async for frame in channel:
+            self._handle_frame(frame)
+        # Unexpected EOF (not triggered by stop()): fail pending requests promptly.
+        if self._channel is channel and self._pending:
+            msg = (
+                f"Agent process exited unexpectedly (code={channel.returncode}). "
+                f"Stderr: {self.stderr}"
+            )
+            for fut in self._pending.values():
+                if not fut.done():
+                    fut.set_exception(RpcError(msg))
+            self._pending.clear()
+
+    def _handle_frame(self, frame: bytes | str) -> None:
+        raw = frame.encode() if isinstance(frame, str) else frame
+        if not raw:
+            return
+
+        # Fast-path pending responses without allocating an intermediate dict for every event.
+        if self._pending and b'"response"' in raw:
+            try:
+                data = anyenv.load_json(raw, return_type=dict)
+            except anyenv.JsonLoadError:
+                logger.debug("Ignoring non-JSON line: %s", raw[:200])
+                return
+            if data.get("type") == "response" and (req_id := data.get("id")) in self._pending:
+                fut = self._pending.pop(req_id)
+                if not fut.done():
+                    fut.set_result(data)
+                return
+
+        # Otherwise it's an event — single-pass JSON decode + Pydantic validation on raw bytes.
         try:
-            data = anyenv.load_json(line, return_type=dict)
-        except anyenv.JsonLoadError:
-            logger.debug("Ignoring non-JSON line: %s", line[:200])
-            return
-
-        # Check if it's a response to a pending request
-        if data.get("type") == "response" and data.get("id") in self._pending:
-            fut = self._pending.pop(data["id"])
-            if not fut.done():
-                fut.set_result(data)
-            return
-
-        # Otherwise it's an event — validate into typed model and notify listeners
-        try:
-            event = AgentSessionEventAdapter.validate_python(data)
+            event = AgentSessionEventAdapter.validate_json(raw)
         except ValidationError as e:
+            if e.errors() and e.errors()[0]["type"] == "json_invalid":
+                logger.debug("Ignoring non-JSON line: %s", raw[:200])
+                return
             # A newer pi than these models know: say so, a dropped event can hang a waiter
+            event_type: Any = None
+            with contextlib.suppress(anyenv.JsonLoadError):
+                event_type = anyenv.load_json(raw, return_type=dict).get("type")
             problems = "; ".join(
                 f"{'.'.join(map(str, err['loc']))}: {err['msg']}" for err in e.errors()[:3]
             )
             logger.warning(
-                "Dropped a pi event these models don't accept: %s (%s)", data.get("type"), problems
+                "Dropped a pi event these models don't accept: %s (%s)", event_type, problems
             )
             return
 
@@ -548,7 +547,8 @@ class RpcClient:
 
     async def _send(self, command: dict[str, Any]) -> dict[str, Any]:
         """Send a command and wait for its response."""
-        if not self._process or not self._process.stdin:
+        channel = self._channel
+        if channel is None:
             msg = "Client not started"
             raise RuntimeError(msg)
 
@@ -560,17 +560,21 @@ class RpcClient:
         fut: asyncio.Future[dict[str, Any]] = loop.create_future()
         self._pending[req_id] = fut
 
-        payload = json.dumps(command, separators=(",", ":")) + "\n"
-        self._process.stdin.write(payload.encode("utf-8"))
-        await self._process.stdin.drain()
+        payload = json.dumps(command, separators=(",", ":")).encode("utf-8")
+        try:
+            await channel.send(payload, flush=True)
+        except ChannelClosedError as exc:
+            self._pending.pop(req_id, None)
+            raise RpcError(f"Channel closed while sending {command.get('type')}: {exc}") from exc
 
         try:
             return await asyncio.wait_for(fut, timeout=30.0)
         except TimeoutError:
-            self._pending.pop(req_id, None)
             raise TimeoutError(
-                f"Timeout waiting for response to {command.get('type')}. Stderr: {self._stderr}"
+                f"Timeout waiting for response to {command.get('type')}. Stderr: {self.stderr}"
             ) from None
+        finally:
+            self._pending.pop(req_id, None)
 
     @staticmethod
     def _get_data(response: dict[str, Any]) -> Any:

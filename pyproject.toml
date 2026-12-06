@@ -29,6 +29,7 @@ dependencies = [
   # Only add below (Copier)
   "anyenv>=3.1.0",
   "pydantic>=2.11",
+  "stdiorpc>=0.1.0",
 ]
 
 [project.urls]
