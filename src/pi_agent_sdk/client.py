@@ -4,6 +4,10 @@ Spawns the agent in RPC mode and provides a typed async API for all operations.
 Communication uses JSONL over stdin/stdout.
 """
 
+# PEP 810 (3.15+): anyenv (about 150 modules) loads when the first record is parsed,
+# not on import. Ignored on 3.14.
+__lazy_modules__ = ["anyenv"]
+
 import asyncio
 from collections.abc import Callable
 import contextlib
