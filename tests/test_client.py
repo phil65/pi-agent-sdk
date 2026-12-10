@@ -387,3 +387,19 @@ def test_an_event_the_models_reject_is_reported(caplog: pytest.LogCaptureFixture
         client._handle_frame(b'{"type": "agent_end", "messages": "not a list"}')
     assert "Dropped a pi event" in caplog.text
     assert "agent_end" in caplog.text
+
+
+def test_a_response_nobody_waits_for_is_not_reported_as_a_dropped_event(
+    caplog: pytest.LogCaptureFixture,
+):
+    """A late response (its request timed out) is no event; an unparsable command's error is."""
+    client = RpcClient()
+    with caplog.at_level("WARNING"):
+        client._handle_frame(
+            b'{"type": "response", "id": "req_1", "command": "bash", "success": true, "data": {}}'
+        )
+        client._handle_frame(
+            b'{"type": "response", "command": "parse", "success": false, "error": "bad JSON"}'
+        )
+    assert "Dropped" not in caplog.text
+    assert "pi rejected command parse: bad JSON" in caplog.text

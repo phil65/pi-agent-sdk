@@ -533,10 +533,19 @@ class RpcClient:
             if e.errors() and e.errors()[0]["type"] == "json_invalid":
                 logger.debug("Ignoring non-JSON line: %s", raw[:200])
                 return
-            # A newer pi than these models know: say so, a dropped event can hang a waiter
-            event_type: Any = None
+            record: dict[str, Any] = {}
             with contextlib.suppress(anyenv.JsonLoadError):
-                event_type = anyenv.load_json(raw, return_type=dict).get("type")
+                record = anyenv.load_json(raw, return_type=dict)
+            if (event_type := record.get("type")) == "response":
+                # Nobody waits for it: its request timed out, or pi could not parse a command
+                if record.get("success") is False:
+                    logger.warning(
+                        "pi rejected command %s: %s", record.get("command"), record.get("error")
+                    )
+                else:
+                    logger.debug("Ignoring a late response to %s", record.get("command"))
+                return
+            # A newer pi than these models know: say so, a dropped event can hang a waiter
             problems = "; ".join(
                 f"{'.'.join(map(str, err['loc']))}: {err['msg']}" for err in e.errors()[:3]
             )
