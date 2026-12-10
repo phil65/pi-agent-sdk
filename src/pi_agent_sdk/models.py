@@ -1646,11 +1646,17 @@ ExtensionUIMethod = Literal[
     "set_editor_text",
 ]
 
+EXTENSION_UI_DIALOG_METHODS: frozenset[str] = frozenset({"select", "confirm", "input", "editor"})
+"""Methods that wait for an `extension_ui_response`; the others are fire-and-forget."""
+
 
 class ExtensionUIRequest(PiBaseModel):
-    """Extension UI request event emitted when an extension needs user input.
+    """Extension UI request emitted when an extension needs user input or shows something.
 
-    Fields vary by method. All methods include type, id, and method.
+    Fields vary by method. All methods include type, id, and method. Dialogs
+    (`select`, `confirm`, `input`, `editor`) wait for an `extension_ui_response`; the
+    other methods (`notify`, `setStatus`, `setWidget`, `setTitle`, `set_editor_text`)
+    expect none.
     """
 
     type: Literal["extension_ui_request"] = "extension_ui_request"
@@ -1669,6 +1675,11 @@ class ExtensionUIRequest(PiBaseModel):
     widget_lines: list[str] | None = None
     widget_placement: Literal["aboveEditor", "belowEditor"] | None = None
     text: str | None = None
+
+    @property
+    def is_dialog(self) -> bool:
+        """Whether pi waits for a response to this request."""
+        return self.method in EXTENSION_UI_DIALOG_METHODS
 
 
 class ExtensionUIResponseValue(PiBaseModel):

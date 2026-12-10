@@ -9,12 +9,13 @@ Communication uses JSONL over stdin/stdout.
 __lazy_modules__ = ["anyenv"]
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 import contextlib
 from dataclasses import dataclass, field
+import inspect
 import json
 import logging
-from typing import TYPE_CHECKING, Any, Literal, Self
+from typing import TYPE_CHECKING, Any, Literal, Self, overload
 
 import anyenv
 from pydantic import ValidationError
@@ -33,6 +34,10 @@ from pi_agent_sdk.models import (
     CycleThinkingLevelData,
     EntriesData,
     ExportHtmlData,
+    ExtensionUIRequest,
+    ExtensionUIResponseCancel,
+    ExtensionUIResponseConfirm,
+    ExtensionUIResponseValue,
     ForkData,
     ForkMessageEntry,
     LastAssistantTextData,
@@ -85,6 +90,18 @@ class RpcClientOptions:
 
 
 EventListener = Callable[[AgentSessionEvent], None]
+ExtensionUIHandler = Callable[[ExtensionUIRequest], Awaitable[None] | None]
+"""Handles an extension UI request; may be sync or async (`async def`)."""
+
+# Fire-and-forget methods: everything else (including methods these models don't know yet)
+# gets a cancel response when nobody answers it, so pi never waits for it.
+_FIRE_AND_FORGET_METHODS = frozenset({
+    "notify",
+    "setStatus",
+    "setWidget",
+    "setTitle",
+    "set_editor_text",
+})
 
 
 class RpcClient:
@@ -105,6 +122,8 @@ class RpcClient:
         self._options = options or RpcClientOptions()
         self._channel: StdioChannel | None = None
         self._event_listeners: list[EventListener] = []
+        self._ui_handlers: list[ExtensionUIHandler] = []
+        self._ui_tasks: set[asyncio.Task[None]] = set()
         self._pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self._request_id = 0
         self._stderr = ""
@@ -165,6 +184,12 @@ class RpcClient:
                 with contextlib.suppress(asyncio.CancelledError):
                     await reader_task
 
+            # Extension UI handlers still running (a handler may call stop() itself)
+            ui_tasks = [t for t in self._ui_tasks if t is not asyncio.current_task()]
+            for task in ui_tasks:
+                task.cancel()
+            await asyncio.gather(*ui_tasks, return_exceptions=True)
+
             # Reject all pending requests
             for fut in self._pending.values():
                 if not fut.done():
@@ -191,6 +216,67 @@ class RpcClient:
                 self._event_listeners.remove(listener)
 
         return unsubscribe
+
+    def on_extension_ui_request(self, handler: ExtensionUIHandler) -> Callable[[], None]:
+        """Handle the requests of pi extensions' `ctx.ui`. Returns an unsubscribe callable.
+
+        Every handler gets every request, dialogs (`request.is_dialog`: select, confirm,
+        input, editor) and fire-and-forget ones (notify, setStatus, setWidget, setTitle,
+        set_editor_text). Answer a dialog with `respond_extension_ui()`; the first answer
+        wins. A handler may be sync or async (async ones run as tasks, so they can await
+        the user or call other client methods).
+
+        Without a handler, the client answers every dialog at once with a cancellation
+        (the extension gets `undefined`, or `false` for confirm) and logs it at info level,
+        so pi never waits. A handler that raises is logged, and its dialog is cancelled.
+        A dialog nobody answers waits until its own `timeout`, if it has one, else forever.
+        """
+        self._ui_handlers.append(handler)
+
+        def unsubscribe() -> None:
+            with contextlib.suppress(ValueError):
+                self._ui_handlers.remove(handler)
+
+        return unsubscribe
+
+    @overload
+    async def respond_extension_ui(self, request_id: str, *, value: str) -> None: ...
+
+    @overload
+    async def respond_extension_ui(self, request_id: str, *, confirmed: bool) -> None: ...
+
+    @overload
+    async def respond_extension_ui(self, request_id: str, *, cancelled: Literal[True]) -> None: ...
+
+    async def respond_extension_ui(
+        self,
+        request_id: str,
+        *,
+        value: str | None = None,
+        confirmed: bool | None = None,
+        cancelled: Literal[True] | None = None,
+    ) -> None:
+        """Answer an extension UI dialog: pass exactly one of the keyword arguments.
+
+        - `value`: the chosen option (select) or the text (input, editor)
+        - `confirmed`: the answer to a confirm dialog
+        - `cancelled=True`: dismiss any dialog
+
+        pi sends no reply; it ignores answers to requests that are already resolved
+        (answered, timed out) or unknown.
+        """
+        given = [arg for arg in (value, confirmed, cancelled or None) if arg is not None]
+        if len(given) != 1:
+            msg = "Pass exactly one of value, confirmed or cancelled"
+            raise ValueError(msg)
+        response: ExtensionUIResponseValue | ExtensionUIResponseConfirm | ExtensionUIResponseCancel
+        if value is not None:
+            response = ExtensionUIResponseValue(id=request_id, value=value)
+        elif confirmed is not None:
+            response = ExtensionUIResponseConfirm(id=request_id, confirmed=confirmed)
+        else:
+            response = ExtensionUIResponseCancel(id=request_id)
+        await self._write(response.model_dump(by_alias=True))
 
     @property
     def stderr(self) -> str:
@@ -551,7 +637,7 @@ class RpcClient:
         try:
             event = AgentSessionEventAdapter.validate_json(raw)
         except ValidationError as e:
-            self._report_unaccepted(raw, e)
+            self._handle_non_event(raw, e)
             return
 
         for listener in list(self._event_listeners):  # listeners may unsubscribe
@@ -560,9 +646,8 @@ class RpcClient:
             except Exception:
                 logger.exception("Event listener error")
 
-    @staticmethod
-    def _report_unaccepted(raw: bytes, error: ValidationError) -> None:
-        """Log a record that is no event these models accept."""
+    def _handle_non_event(self, raw: bytes, error: ValidationError) -> None:
+        """Dispatch an extension UI request, or log a record these models don't accept."""
         if error.errors() and error.errors()[0]["type"] == "json_invalid":
             logger.debug("Ignoring non-JSON line: %s", raw[:200])
             return
@@ -580,20 +665,78 @@ class RpcClient:
             else:
                 logger.debug("Ignoring a late response to %s", record.get("command"))
             return
+        if event_type == "extension_ui_request":
+            self._handle_ui_request(record)
+            return
         # A newer pi than these models know: say so, a dropped event can hang a waiter
-        problems = "; ".join(
-            f"{'.'.join(map(str, err['loc']))}: {err['msg']}" for err in error.errors()[:3]
-        )
         logger.warning(
-            "Dropped a pi event these models don't accept: %s (%s)", event_type, problems
+            "Dropped a pi event these models don't accept: %s (%s)",
+            event_type,
+            _summarize(error),
         )
+
+    def _handle_ui_request(self, record: dict[str, Any]) -> None:
+        """Pass an extension UI request to the handlers, or cancel a dialog nobody takes."""
+        try:
+            request = ExtensionUIRequest.model_validate(record)
+        except ValidationError as e:
+            method, request_id = record.get("method"), record.get("id")
+            logger.warning(
+                "Got an extension UI request these models don't accept: %s (%s)",
+                method,
+                _summarize(e),
+            )
+            if isinstance(request_id, str) and method not in _FIRE_AND_FORGET_METHODS:
+                self._spawn_ui_task(self._cancel_ui_request(request_id))
+            return
+
+        if not self._ui_handlers:
+            if request.is_dialog:
+                logger.info(
+                    "No extension UI handler: cancelled the %s dialog %r",
+                    request.method,
+                    request.title,
+                )
+                self._spawn_ui_task(self._cancel_ui_request(request.id))
+            else:
+                logger.debug("No extension UI handler: ignored %s", request.method)
+            return
+
+        for handler in list(self._ui_handlers):  # handlers may unsubscribe
+            try:
+                result = handler(request)
+            except Exception:
+                logger.exception("Extension UI handler error (%s)", request.method)
+                if request.is_dialog:
+                    self._spawn_ui_task(self._cancel_ui_request(request.id))
+                continue
+            if inspect.isawaitable(result):
+                self._spawn_ui_task(self._run_ui_handler(result, request))
+
+    async def _run_ui_handler(self, result: Awaitable[None], request: ExtensionUIRequest) -> None:
+        try:
+            await result
+        except Exception:
+            logger.exception("Extension UI handler error (%s)", request.method)
+            if request.is_dialog:
+                await self._cancel_ui_request(request.id)
+
+    async def _cancel_ui_request(self, request_id: str) -> None:
+        try:
+            await self.respond_extension_ui(request_id, cancelled=True)
+        except (RpcError, RuntimeError) as e:  # pi exited, or the client stopped
+            logger.debug("Could not cancel extension UI request %s: %s", request_id, e)
+
+    def _spawn_ui_task(self, coro: Awaitable[None]) -> None:
+        task = asyncio.ensure_future(coro)
+        self._ui_tasks.add(task)
+        task.add_done_callback(self._ui_tasks.discard)
 
     async def _send(
         self, command: dict[str, Any], *, timeout: float | Literal["default"] | None = "default"
     ) -> dict[str, Any]:
         """Send a command and wait for its response (`timeout=None`: as long as it takes)."""
-        channel = self._channel
-        if channel is None:
+        if self._channel is None:
             msg = "Client not started"
             raise RuntimeError(msg)
 
@@ -605,12 +748,11 @@ class RpcClient:
         fut: asyncio.Future[dict[str, Any]] = loop.create_future()
         self._pending[req_id] = fut
 
-        payload = json.dumps(command, separators=(",", ":")).encode("utf-8")
         try:
-            await channel.send(payload, flush=True)
-        except ChannelClosedError as exc:
+            await self._write(command)
+        except RpcError:
             self._pending.pop(req_id, None)
-            raise RpcError(f"Channel closed while sending {command.get('type')}: {exc}") from exc
+            raise
 
         try:
             wait = self._options.response_timeout if timeout == "default" else timeout
@@ -622,12 +764,31 @@ class RpcClient:
         finally:
             self._pending.pop(req_id, None)
 
+    async def _write(self, record: dict[str, Any]) -> None:
+        """Write one record to pi's stdin."""
+        channel = self._channel
+        if channel is None:
+            msg = "Client not started"
+            raise RuntimeError(msg)
+        payload = json.dumps(record, separators=(",", ":")).encode("utf-8")
+        try:
+            await channel.send(payload, flush=True)
+        except ChannelClosedError as exc:
+            raise RpcError(f"Channel closed while sending {record.get('type')}: {exc}") from exc
+
     @staticmethod
     def _get_data(response: dict[str, Any]) -> Any:
         """Extract data from a successful response, or raise on error."""
         if not response.get("success"):
             raise RpcError(response.get("error", "Unknown RPC error"))
         return response.get("data") or {}
+
+
+def _summarize(error: ValidationError) -> str:
+    """The first validation problems, for a log line."""
+    return "; ".join(
+        f"{'.'.join(map(str, err['loc']))}: {err['msg']}" for err in error.errors()[:3]
+    )
 
 
 if __name__ == "__main__":

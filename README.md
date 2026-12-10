@@ -88,8 +88,9 @@ What you get:
   `switch_session`, `fork`, `clone`, `get_entries`, `get_tree`, `export_html`), messages and
   commands.
 - **Typed events**: agent / turn / message / tool lifecycle, `agent_settled`, queue, compaction
-  and retry events, `bash_execution_update`. Extension UI requests and responses have models, but
-  the client does not deliver or answer them yet.
+  and retry events, `bash_execution_update`.
+- **Extension UI**: dialogs and notifications of pi extensions (`ctx.ui`) reach your handler,
+  which answers the dialogs; without a handler, dialogs are cancelled at once so pi never waits.
 - **The run lifecycle done right**: `prompt()` returns the prompt's disposition
   (`started` / `queued` / `handled`); `wait_for_idle()` and `prompt_and_wait()` wait for
   `agent_settled`, not the first `agent_end`, and return at once for a `handled` prompt.
@@ -98,6 +99,42 @@ What you get:
   `prompt`, `bash` and `compact` answer when done (a prompt for an extension command answers
   when the command finished) and wait as long as pi works on them. Bound them with
   `asyncio.timeout()`; `prompt_and_wait(timeout=...)` bounds the whole call.
+
+## Extension UI
+
+pi extensions can ask the user through `ctx.ui`: dialogs (`select`, `confirm`, `input`, `editor`)
+wait for an answer, the other methods (`notify`, `setStatus`, `setWidget`, `setTitle`,
+`set_editor_text`) are fire-and-forget. Register a handler (sync or `async`) to get both as
+`ExtensionUIRequest` models, and answer dialogs with `respond_extension_ui()`:
+
+```python
+from pi_agent_sdk.models import ExtensionUIRequest
+
+
+async def ask_user(request: ExtensionUIRequest) -> None:
+    match request.method:
+        case "confirm":
+            await client.respond_extension_ui(request.id, confirmed=True)
+        case "select" if request.options:
+            await client.respond_extension_ui(request.id, value=request.options[0])
+        case "input" | "editor":
+            await client.respond_extension_ui(request.id, value="some text")
+        case "notify":
+            print(request.message)
+
+
+unsubscribe = client.on_extension_ui_request(ask_user)
+```
+
+`respond_extension_ui(request_id, ...)` takes exactly one of `value=` (select, input, editor),
+`confirmed=` (confirm) or `cancelled=True` (any dialog), as in pi's
+[RPC extension UI](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/rpc-extension-ui.md)
+protocol.
+
+**Default:** while no handler is registered, the client cancels every dialog right away (the
+extension gets `undefined`, or `false` for a confirm) and logs that at info level; notifications
+are ignored. A handler that raises is logged and its dialog cancelled. A dialog your handler never
+answers waits for its own `timeout` (if the extension set one), so answer every dialog.
 
 ## Strict models
 

@@ -24,7 +24,7 @@ protocol code). Write "unpinned (tracks latest)" if no version is targeted.
 
 | Spec | URL | Targets | Code | Update check |
 |---|---|---|---|---|
-| pi RPC mode | https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/rpc.md | unpinned (tracks latest); last synced with pi 1.9.0 on 2026-12-10 (incl. a live run) | `src/pi_agent_sdk/models.py`, `src/pi_agent_sdk/client.py` | upstream `packages/coding-agent/src/modes/rpc/rpc-types.ts`, `rpc-client.ts`, `docs/json.md`, `docs/rpc-commands.md`; https://github.com/earendil-works/pi/releases |
+| pi RPC mode | https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/rpc.md | unpinned (tracks latest); last synced with pi 1.9.0 on 2026-12-10 (incl. a live run; extension UI live-tested with an `-e` extension) | `src/pi_agent_sdk/models.py`, `src/pi_agent_sdk/client.py` | upstream `packages/coding-agent/src/modes/rpc/rpc-types.ts`, `rpc-client.ts`, `docs/json.md`, `docs/rpc-commands.md`, `docs/rpc-extension-ui.md`; https://github.com/earendil-works/pi/releases |
 
 ## Syncing with upstream
 
@@ -54,5 +54,8 @@ Upstream: https://github.com/earendil-works/pi (formerly `badlogic/pi-mono`), np
 - Models use `extra="forbid"` only with `PI_AGENT_SDK_STRICT_MODELS=1` set at import time
   (`STRICT_MODELS` in `models.py`), `"ignore"` otherwise. `tests/conftest.py` sets it, so our
   suite is strict; users' test suites are not (a newer pi field would drop events there).
+- Extension UI (`docs/rpc-extension-ui.md` upstream): `extension_ui_request` records are no
+  session events; they arrive through the event validation's failure path
+  (`RpcClient._handle_non_event`). Dialogs nobody handles get `{"cancelled": true}` at once.
 - Read stdout in chunks and split on LF: single records (e.g. `get_available_models`) exceed
   asyncio's 64 KiB `readline()` limit.
