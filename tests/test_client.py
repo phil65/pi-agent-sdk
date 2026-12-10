@@ -13,6 +13,7 @@ from pi_agent_sdk.models import (
     AgentSettledEvent,
     LabelEntry,
     MessageUpdateEvent,
+    RpcBashCommand,
     SessionMessageEntry,
 )
 
@@ -424,3 +425,13 @@ def test_a_response_nobody_waits_for_is_not_reported_as_a_dropped_event(
         )
     assert "Dropped" not in caplog.text
     assert "pi rejected command parse: bad JSON" in caplog.text
+
+
+def test_bash_command_model_carries_exclude_from_context():
+    command = RpcBashCommand(id="1", command="ls", exclude_from_context=True)
+    assert command.model_dump(by_alias=True, exclude_none=True) == {
+        "type": "bash",
+        "id": "1",
+        "command": "ls",
+        "excludeFromContext": True,
+    }

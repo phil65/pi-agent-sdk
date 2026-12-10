@@ -1319,6 +1319,8 @@ class RpcBashCommand(PiBaseModel):
     type: Literal["bash"] = "bash"
     id: str
     command: str
+    exclude_from_context: bool | None = None
+    """Keep the run out of the model context (like the `!!` prefix)."""
 
 
 class RpcAbortBashCommand(PiBaseModel):
