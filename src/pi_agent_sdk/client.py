@@ -78,8 +78,9 @@ class RpcClientOptions:
     response_timeout: float = 30.0
     """Seconds to wait for a command's response.
 
-    `bash` and `compact` answer only when their work is done: they wait as long as pi
-    works on them (cancel with `abort_bash()` / `abort()`).
+    `prompt`, `bash` and `compact` answer only when their work is done: they wait as long
+    as pi works on them (cancel with `abort_bash()` / `abort()`, or bound the wait with
+    `asyncio.timeout()`). If pi exits, they fail at once.
     """
 
 
@@ -213,13 +214,17 @@ class RpcClient:
         Returns the prompt's disposition. If it is "handled", no run started for this
         prompt, so don't wait for `agent_settled`. `streaming_behavior` is required
         while the agent is streaming.
+
+        Waits for pi's response without `response_timeout`: pi answers a prompt for an
+        extension command only when the command is done (which can include its own
+        model calls and dialogs). Wrap the call in `asyncio.timeout()` to bound it.
         """
         payload: dict[str, Any] = {"type": "prompt", "message": message}
         if images:
             payload["images"] = [img.model_dump(by_alias=True) for img in images]
         if streaming_behavior:
             payload["streamingBehavior"] = streaming_behavior
-        resp = await self._send(payload)
+        resp = await self._send(payload, timeout=None)
         return PromptData.model_validate(self._get_data(resp)).disposition
 
     async def steer(
@@ -468,13 +473,22 @@ class RpcClient:
         """Send a prompt and wait for completion, returning all validated events.
 
         Returns right away (with the events seen so far) when the prompt was
-        "handled" without starting a run.
+        "handled" without starting a run. `timeout` bounds the whole call, the wait
+        for the prompt's response included.
         """
-        done: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        done: asyncio.Future[None] = loop.create_future()
         collect_task = asyncio.create_task(self._collect_until_settled(timeout, done))
         await asyncio.sleep(0)  # subscribe before sending
         try:
-            disposition = await self.prompt(message, images)
+            async with asyncio.timeout_at(deadline):
+                disposition = await self.prompt(message, images)
+        except TimeoutError:
+            collect_task.cancel()
+            raise TimeoutError(
+                f"Timeout waiting for response to prompt. Stderr: {self.stderr}"
+            ) from None
         except BaseException:
             collect_task.cancel()
             raise

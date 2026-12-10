@@ -1,5 +1,6 @@
 """The client against a fake `pi --mode rpc` speaking the pi 1.9 wire format."""
 
+import asyncio
 import json
 import sys
 import textwrap
@@ -125,6 +126,11 @@ for line in sys.stdin:
     cmd = json.loads(line)
     reply = {"id": cmd.get("id"), "type": "response", "command": cmd["type"], "success": True}
     match cmd["type"]:
+        case "prompt" if cmd["message"] == "/slow":
+            time.sleep(0.5)  # an extension command answers when it is done
+            out({**reply, "data": {"disposition": "handled"}})
+        case "prompt" if cmd["message"] == "/crash":
+            sys.exit(3)
         case "prompt" if cmd["message"].startswith("/"):
             out({**reply, "data": {"disposition": "handled"}})
         case "prompt":
@@ -236,6 +242,23 @@ async def test_bash_and_compact_outlast_the_response_timeout(tmp_path):
         assert (await client.compact()).tokens_before == 9  # noqa: PLR2004
         with pytest.raises(TimeoutError, match="export_html"):
             await client.export_html()
+
+
+async def test_prompt_outlasts_the_response_timeout(tmp_path):
+    """Pi answers a prompt for an extension command only when the command is done."""
+    async with RpcClient(fake_pi_options(tmp_path, response_timeout=0.2)) as client:
+        assert await client.prompt("/slow") == "handled"
+        with pytest.raises(TimeoutError):
+            async with asyncio.timeout(0.1):
+                await client.prompt("/slow")
+        with pytest.raises(TimeoutError, match="response to prompt"):
+            await client.prompt_and_wait("/slow", timeout=0.1)
+
+
+async def test_a_prompt_fails_at_once_when_pi_exits(client: RpcClient):
+    with pytest.raises(RpcError, match="exited unexpectedly"):
+        async with asyncio.timeout(5):
+            await client.prompt("/crash")
 
 
 async def test_bash_streams_updates_and_excludes_from_context(client: RpcClient):

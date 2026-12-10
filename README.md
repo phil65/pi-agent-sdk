@@ -95,7 +95,9 @@ What you get:
   `agent_settled`, not the first `agent_end`, and return at once for a `handled` prompt.
 - **Strict JSONL framing**: records are split on LF only, whatever their size.
 - **Timeouts**: commands wait `RpcClientOptions.response_timeout` (30 s) for their response;
-  `bash` and `compact` answer when done and wait as long as pi works on them.
+  `prompt`, `bash` and `compact` answer when done (a prompt for an extension command answers
+  when the command finished) and wait as long as pi works on them. Bound them with
+  `asyncio.timeout()`; `prompt_and_wait(timeout=...)` bounds the whole call.
 
 ## Strict models
 
