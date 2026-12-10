@@ -88,11 +88,14 @@ What you get:
   `switch_session`, `fork`, `clone`, `get_entries`, `get_tree`, `export_html`), messages and
   commands.
 - **Typed events**: agent / turn / message / tool lifecycle, `agent_settled`, queue, compaction
-  and retry events, `bash_execution_update`, extension UI requests.
+  and retry events, `bash_execution_update`. Extension UI requests and responses have models, but
+  the client does not deliver or answer them yet.
 - **The run lifecycle done right**: `prompt()` returns the prompt's disposition
   (`started` / `queued` / `handled`); `wait_for_idle()` and `prompt_and_wait()` wait for
   `agent_settled`, not the first `agent_end`, and return at once for a `handled` prompt.
 - **Strict JSONL framing**: records are split on LF only, whatever their size.
+- **Timeouts**: commands wait `RpcClientOptions.response_timeout` (30 s) for their response;
+  `bash` and `compact` answer when done and wait as long as pi works on them.
 
 ## License
 
