@@ -37,7 +37,7 @@ Upstream: https://github.com/earendil-works/pi (formerly `badlogic/pi-mono`), np
 2. Port the changes to `models.py` / `client.py` with tests in `tests/test_client.py` (a fake
    `pi` script speaking the wire format).
 3. Check live against the real CLI without model calls (`get_state`, `get_entries`, `get_tree`,
-   `get_available_models`, ...) with strict models: import pytest first, so `extra="forbid"`.
+   `get_available_models`, ...) with strict models: set `PI_AGENT_SDK_STRICT_MODELS=1`, so `extra="forbid"`.
    `bunx --bun @earendil-works/pi-coding-agent@<version> --mode rpc --no-session` runs a given
    version without installing it.
    Then one short real prompt (`prompt_and_wait("Reply with exactly: pong")`, a fraction of a
@@ -51,6 +51,8 @@ Upstream: https://github.com/earendil-works/pi (formerly `badlogic/pi-mono`), np
 - RPC/JSON mode is **delta-only**: `message_update` carries `usage` and the
   `assistantMessageEvent` without the SDK's cumulative `message` / `partial` snapshots.
 - `agent_end` ends one low-level run (`willRetry`); `agent_settled` means pi is done.
-- Models use `extra="forbid"` under pytest and `"ignore"` otherwise (`IS_DEV` in `models.py`).
+- Models use `extra="forbid"` only with `PI_AGENT_SDK_STRICT_MODELS=1` set at import time
+  (`STRICT_MODELS` in `models.py`), `"ignore"` otherwise. `tests/conftest.py` sets it, so our
+  suite is strict; users' test suites are not (a newer pi field would drop events there).
 - Read stdout in chunks and split on LF: single records (e.g. `get_available_models`) exceed
   asyncio's 64 KiB `readline()` limit.

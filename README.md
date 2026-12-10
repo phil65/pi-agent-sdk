@@ -97,6 +97,13 @@ What you get:
 - **Timeouts**: commands wait `RpcClientOptions.response_timeout` (30 s) for their response;
   `bash` and `compact` answer when done and wait as long as pi works on them.
 
+## Strict models
+
+The models ignore fields they don't know, so a newer pi keeps working. To find such fields (when
+syncing with a new pi release, or in your own tests), set `PI_AGENT_SDK_STRICT_MODELS=1` before
+`pi_agent_sdk` is imported: the models then reject unknown fields, and the client drops (and logs)
+every event they reject.
+
 ## License
 
 MIT

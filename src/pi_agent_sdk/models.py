@@ -7,14 +7,21 @@ Based on:
 - packages/coding-agent/src/core/agent-session.ts (session types)
 """
 
-import sys
+import os
 from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Discriminator, TypeAdapter
 from pydantic.alias_generators import to_camel
 
 
-IS_DEV = "pytest" in sys.modules
+STRICT_MODELS = os.environ.get("PI_AGENT_SDK_STRICT_MODELS") == "1"
+"""Reject unknown fields (`extra="forbid"`) instead of ignoring them.
+
+Set the environment variable `PI_AGENT_SDK_STRICT_MODELS=1` before the first import to
+find fields a newer pi sends that these models lack. Off by default: a strict model drops
+the whole event, which can hang a waiter such as `wait_for_idle()`.
+"""
+IS_DEV = STRICT_MODELS  # former name
 
 
 # =============================================================================
@@ -32,7 +39,7 @@ class PiBaseModel(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
         alias_generator=to_camel,
-        extra="forbid" if IS_DEV else "ignore",
+        extra="forbid" if STRICT_MODELS else "ignore",
         defer_build=True,
         use_attribute_docstrings=True,
     )
