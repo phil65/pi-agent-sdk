@@ -51,22 +51,29 @@ KnownApi = Literal[
     "anthropic-messages",
     "bedrock-converse-stream",
     "google-generative-ai",
-    "google-gemini-cli",
     "google-vertex",
+    "google-interactions",
+    "pi-messages",
+    # Known to older pi releases
+    "google-gemini-cli",
 ]
 
 Api = str  # KnownApi | arbitrary string
 
 KnownProvider = Literal[
     "amazon-bedrock",
+    "ant-ling",
     "anthropic",
     "google",
-    "google-gemini-cli",
-    "google-antigravity",
+    "google-ai-ultra",
     "google-vertex",
     "openai",
-    "azure-openai-responses",
+    "azure",
     "openai-codex",
+    "radius",
+    "typesafe",
+    "nvidia",
+    "deepseek",
     "github-copilot",
     "xai",
     "groq",
@@ -74,13 +81,34 @@ KnownProvider = Literal[
     "openrouter",
     "vercel-ai-gateway",
     "zai",
+    "zai-coding-cn",
     "mistral",
     "minimax",
     "minimax-cn",
+    "moonshotai",
+    "moonshotai-cn",
     "huggingface",
+    "fireworks",
+    "together",
+    "baseten",
     "opencode",
     "opencode-go",
     "kimi-coding",
+    "meta",
+    "cloudflare-workers-ai",
+    "cloudflare-ai-gateway",
+    "qwen-token-plan",
+    "qwen-token-plan-cn",
+    "qwen-token-plan-individual",
+    "qwen-token-plan-individual-cn",
+    "xiaomi",
+    "xiaomi-token-plan-cn",
+    "xiaomi-token-plan-ams",
+    "xiaomi-token-plan-sgp",
+    # Known to older pi releases
+    "google-gemini-cli",
+    "google-antigravity",
+    "azure-openai-responses",
 ]
 
 Provider = str  # KnownProvider | arbitrary string
@@ -448,6 +476,10 @@ class Model(PiBaseModel):
     sampling_params_by_thinking_level: dict[str, Any] | None = None
     headers: dict[str, str] | None = None
     compat: dict[str, Any] | None = None
+    rank: float | None = None
+    """Place among similar matches in model lists and fuzzy lookups; lower first, unset is 0."""
+    label: str | None = None
+    """Short note model lists show next to the model, such as "preset" or "hf cache"."""
 
 
 # =============================================================================

@@ -24,7 +24,7 @@ protocol code). Write "unpinned (tracks latest)" if no version is targeted.
 
 | Spec | URL | Targets | Code | Update check |
 |---|---|---|---|---|
-| pi RPC mode | https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/rpc.md | unpinned (tracks latest); last synced with pi 1.8.0 on 2026-12-06 (incl. a live run) | `src/pi_agent_sdk/models.py`, `src/pi_agent_sdk/client.py` | upstream `packages/coding-agent/src/modes/rpc/rpc-types.ts`, `rpc-client.ts`, `docs/json.md`, `docs/rpc-commands.md`; https://github.com/earendil-works/pi/releases |
+| pi RPC mode | https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/rpc.md | unpinned (tracks latest); last synced with pi 1.9.0 on 2026-12-10 (incl. a live run) | `src/pi_agent_sdk/models.py`, `src/pi_agent_sdk/client.py` | upstream `packages/coding-agent/src/modes/rpc/rpc-types.ts`, `rpc-client.ts`, `docs/json.md`, `docs/rpc-commands.md`; https://github.com/earendil-works/pi/releases |
 
 ## Syncing with upstream
 

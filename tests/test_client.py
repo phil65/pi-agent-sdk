@@ -1,4 +1,4 @@
-"""The client against a fake `pi --mode rpc` speaking the pi 1.7 wire format."""
+"""The client against a fake `pi --mode rpc` speaking the pi 1.9 wire format."""
 
 import sys
 import textwrap
@@ -92,11 +92,28 @@ ENTRIES = [
     },
 ]
 
+# A pi 1.9 llama.cpp model: `rank` and `label` are new in 1.9.
+MODEL = {
+    "id": "qwen3.8",
+    "name": "Qwen 3.8",
+    "api": "openai-completions",
+    "provider": "llama-cpp",
+    "baseUrl": "http://localhost:8080/v1",
+    "reasoning": True,
+    "input": ["text"],
+    "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+    "contextWindow": 32768,
+    "maxTokens": 8192,
+    "rank": 1,
+    "label": "hf cache",
+}
+
 FAKE_PI = """
 import json, sys
 
 RUN = json.loads(sys.argv[-1])
 ENTRIES = json.loads(sys.argv[-2])
+MODEL = json.loads(sys.argv[-3])
 
 def out(obj):
     sys.stdout.write(json.dumps(obj) + "\\n")
@@ -125,6 +142,8 @@ for line in sys.stdin:
             node = {"entry": ENTRIES[1], "children": [], "label": "start"}
             out({**reply, "data": {"tree": [{"entry": ENTRIES[0], "children": [node]}],
                                    "leafId": "e2"}})
+        case "get_available_models":
+            out({**reply, "data": {"models": [MODEL]}})
         case "clone":
             out({**reply, "data": {"cancelled": False}})
         case "bash":
@@ -144,7 +163,7 @@ async def client(tmp_path):
     script = tmp_path / "pi"
     script.write_text(f"#!{sys.executable}\n" + textwrap.dedent(FAKE_PI))
     script.chmod(0o755)
-    args = [json.dumps(ENTRIES), json.dumps(RUN)]
+    args = [json.dumps(MODEL), json.dumps(ENTRIES), json.dumps(RUN)]
     async with RpcClient(RpcClientOptions(cli_path=str(script), args=args)) as c:
         yield c
 
@@ -188,6 +207,12 @@ async def test_new_commands(client: RpcClient):
     child = tree.tree[0].children[0]
     assert isinstance(child.entry, LabelEntry)
     assert child.label == "start"
+
+
+async def test_available_models_carry_rank_and_label(client: RpcClient):
+    """Pi 1.9 ranks and labels models (llama.cpp presets, cache copies)."""
+    [model] = await client.get_available_models()
+    assert (model.rank, model.label) == (1, "hf cache")
 
 
 async def test_bash_streams_updates_and_excludes_from_context(client: RpcClient):

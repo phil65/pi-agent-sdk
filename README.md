@@ -35,7 +35,7 @@ Async Python client for the [pi coding agent](https://github.com/earendil-works/
 protocol over stdin/stdout, and gives you typed Pydantic models for every command, response and
 event.
 
-Tracks pi's RPC protocol (last synced with pi 1.7.0).
+Tracks pi's RPC protocol (last synced with pi 1.9.0).
 
 ## Install
 
