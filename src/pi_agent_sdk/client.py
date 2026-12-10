@@ -71,6 +71,12 @@ class RpcClientOptions:
     provider: str | None = None
     model: str | None = None
     args: list[str] = field(default_factory=list)
+    response_timeout: float = 30.0
+    """Seconds to wait for a command's response.
+
+    `bash` and `compact` answer only when their work is done: they wait as long as pi
+    works on them (cancel with `abort_bash()` / `abort()`).
+    """
 
 
 EventListener = Callable[[AgentSessionEvent], None]
@@ -299,7 +305,7 @@ class RpcClient:
         payload: dict[str, Any] = {"type": "compact"}
         if custom_instructions:
             payload["customInstructions"] = custom_instructions
-        resp = await self._send(payload)
+        resp = await self._send(payload, timeout=None)
         return CompactionResult.model_validate(self._get_data(resp))
 
     async def set_auto_compaction(self, enabled: bool) -> None:
@@ -324,7 +330,7 @@ class RpcClient:
         payload: dict[str, Any] = {"type": "bash", "command": command}
         if exclude_from_context:
             payload["excludeFromContext"] = True
-        resp = await self._send(payload)
+        resp = await self._send(payload, timeout=None)
         return BashResult.model_validate(self._get_data(resp))
 
     async def abort_bash(self) -> None:
@@ -545,8 +551,10 @@ class RpcClient:
             except Exception:
                 logger.exception("Event listener error")
 
-    async def _send(self, command: dict[str, Any]) -> dict[str, Any]:
-        """Send a command and wait for its response."""
+    async def _send(
+        self, command: dict[str, Any], *, timeout: float | Literal["default"] | None = "default"
+    ) -> dict[str, Any]:
+        """Send a command and wait for its response (`timeout=None`: as long as it takes)."""
         channel = self._channel
         if channel is None:
             msg = "Client not started"
@@ -568,7 +576,8 @@ class RpcClient:
             raise RpcError(f"Channel closed while sending {command.get('type')}: {exc}") from exc
 
         try:
-            return await asyncio.wait_for(fut, timeout=30.0)
+            wait = self._options.response_timeout if timeout == "default" else timeout
+            return await asyncio.wait_for(fut, timeout=wait)
         except TimeoutError:
             raise TimeoutError(
                 f"Timeout waiting for response to {command.get('type')}. Stderr: {self.stderr}"

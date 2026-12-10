@@ -1,5 +1,6 @@
 """The client against a fake `pi --mode rpc` speaking the pi 1.9 wire format."""
 
+import json
 import sys
 import textwrap
 
@@ -109,7 +110,7 @@ MODEL = {
 }
 
 FAKE_PI = """
-import json, sys
+import json, sys, time
 
 RUN = json.loads(sys.argv[-1])
 ENTRIES = json.loads(sys.argv[-2])
@@ -146,6 +147,16 @@ for line in sys.stdin:
             out({**reply, "data": {"models": [MODEL]}})
         case "clone":
             out({**reply, "data": {"cancelled": False}})
+        case "bash" if cmd["command"] == "slow":
+            time.sleep(0.5)
+            out({**reply, "data": {"output": "", "exitCode": 0}})
+        case "compact":
+            time.sleep(0.5)
+            data = {"summary": "s", "firstKeptEntryId": "e2", "tokensBefore": 9}
+            out({**reply, "data": data})
+        case "export_html":
+            time.sleep(0.5)
+            out({**reply, "data": {"path": "/x"}})
         case "bash":
             out({"type": "bash_execution_update", "id": cmd["id"], "delta": "hi\\n"})
             assert cmd.get("excludeFromContext") is True
@@ -156,15 +167,17 @@ for line in sys.stdin:
 """
 
 
-@pytest.fixture
-async def client(tmp_path):
-    import json
-
+def fake_pi_options(tmp_path, **kwargs) -> RpcClientOptions:
     script = tmp_path / "pi"
     script.write_text(f"#!{sys.executable}\n" + textwrap.dedent(FAKE_PI))
     script.chmod(0o755)
     args = [json.dumps(MODEL), json.dumps(ENTRIES), json.dumps(RUN)]
-    async with RpcClient(RpcClientOptions(cli_path=str(script), args=args)) as c:
+    return RpcClientOptions(cli_path=str(script), args=args, **kwargs)
+
+
+@pytest.fixture
+async def client(tmp_path):
+    async with RpcClient(fake_pi_options(tmp_path)) as c:
         yield c
 
 
@@ -213,6 +226,15 @@ async def test_available_models_carry_rank_and_label(client: RpcClient):
     """Pi 1.9 ranks and labels models (llama.cpp presets, cache copies)."""
     [model] = await client.get_available_models()
     assert (model.rank, model.label) == (1, "hf cache")
+
+
+async def test_bash_and_compact_outlast_the_response_timeout(tmp_path):
+    """Both answer only when done: a long command must not time out (it did after 30 s)."""
+    async with RpcClient(fake_pi_options(tmp_path, response_timeout=0.2)) as client:
+        assert (await client.bash("slow")).exit_code == 0
+        assert (await client.compact()).tokens_before == 9  # noqa: PLR2004
+        with pytest.raises(TimeoutError, match="export_html"):
+            await client.export_html()
 
 
 async def test_bash_streams_updates_and_excludes_from_context(client: RpcClient):
