@@ -344,6 +344,27 @@ async def test_non_json_noise_and_large_frames(tmp_path):
         assert await client.get_last_assistant_text() == big_text
 
 
+async def test_json_lines_that_are_no_objects_are_skipped(tmp_path):
+    """A stray JSON array or scalar on stdout killed the reader: later responses never came."""
+    script = tmp_path / "stray_pi"
+    script.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        "for line in sys.stdin:\n"
+        "    cmd = json.loads(line)\n"
+        "    sys.stdout.write('[\"response\"]\\n42\\n')\n"
+        "    reply = {'id': cmd['id'], 'type': 'response', 'command': cmd['type'],\n"
+        "             'success': True, 'data': {'text': 'ok'}}\n"
+        "    sys.stdout.write(json.dumps(reply) + '\\n')\n"
+        "    sys.stdout.flush()\n"
+    )
+    script.chmod(0o755)
+    options = RpcClientOptions(cli_path=str(script), response_timeout=2)
+    async with RpcClient(options) as client:
+        assert await client.get_last_assistant_text() == "ok"
+        assert await client.get_last_assistant_text() == "ok"
+
+
 async def test_rpc_error_response(client: RpcClient):
     """Error responses raise ``RpcError``."""
     with pytest.raises(RpcError, match="unknown get_state"):

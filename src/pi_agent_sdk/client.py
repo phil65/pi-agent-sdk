@@ -496,7 +496,10 @@ class RpcClient:
         if channel is None:
             return
         async for frame in channel:
-            self._handle_frame(frame)
+            try:
+                self._handle_frame(frame)
+            except Exception:  # one bad record must not stop the reader
+                logger.exception("Failed to handle a pi record: %s", frame[:200])
         # Unexpected EOF (not triggered by stop()): fail pending requests promptly.
         if self._channel is channel and self._pending:
             msg = (
@@ -517,8 +520,8 @@ class RpcClient:
         if self._pending and b'"response"' in raw:
             try:
                 data = anyenv.load_json(raw, return_type=dict)
-            except anyenv.JsonLoadError:
-                logger.debug("Ignoring non-JSON line: %s", raw[:200])
+            except anyenv.JsonLoadError, TypeError:  # TypeError: JSON, but no object
+                logger.debug("Ignoring a line that is no JSON object: %s", raw[:200])
                 return
             if data.get("type") == "response" and (req_id := data.get("id")) in self._pending:
                 fut = self._pending.pop(req_id)
@@ -530,28 +533,7 @@ class RpcClient:
         try:
             event = AgentSessionEventAdapter.validate_json(raw)
         except ValidationError as e:
-            if e.errors() and e.errors()[0]["type"] == "json_invalid":
-                logger.debug("Ignoring non-JSON line: %s", raw[:200])
-                return
-            record: dict[str, Any] = {}
-            with contextlib.suppress(anyenv.JsonLoadError):
-                record = anyenv.load_json(raw, return_type=dict)
-            if (event_type := record.get("type")) == "response":
-                # Nobody waits for it: its request timed out, or pi could not parse a command
-                if record.get("success") is False:
-                    logger.warning(
-                        "pi rejected command %s: %s", record.get("command"), record.get("error")
-                    )
-                else:
-                    logger.debug("Ignoring a late response to %s", record.get("command"))
-                return
-            # A newer pi than these models know: say so, a dropped event can hang a waiter
-            problems = "; ".join(
-                f"{'.'.join(map(str, err['loc']))}: {err['msg']}" for err in e.errors()[:3]
-            )
-            logger.warning(
-                "Dropped a pi event these models don't accept: %s (%s)", event_type, problems
-            )
+            self._report_unaccepted(raw, e)
             return
 
         for listener in list(self._event_listeners):  # listeners may unsubscribe
@@ -559,6 +541,34 @@ class RpcClient:
                 listener(event)
             except Exception:
                 logger.exception("Event listener error")
+
+    @staticmethod
+    def _report_unaccepted(raw: bytes, error: ValidationError) -> None:
+        """Log a record that is no event these models accept."""
+        if error.errors() and error.errors()[0]["type"] == "json_invalid":
+            logger.debug("Ignoring non-JSON line: %s", raw[:200])
+            return
+        try:
+            record = anyenv.load_json(raw, return_type=dict)
+        except anyenv.JsonLoadError, TypeError:
+            logger.debug("Ignoring a line that is no JSON object: %s", raw[:200])
+            return
+        if (event_type := record.get("type")) == "response":
+            # Nobody waits for it: its request timed out, or pi could not parse a command
+            if record.get("success") is False:
+                logger.warning(
+                    "pi rejected command %s: %s", record.get("command"), record.get("error")
+                )
+            else:
+                logger.debug("Ignoring a late response to %s", record.get("command"))
+            return
+        # A newer pi than these models know: say so, a dropped event can hang a waiter
+        problems = "; ".join(
+            f"{'.'.join(map(str, err['loc']))}: {err['msg']}" for err in error.errors()[:3]
+        )
+        logger.warning(
+            "Dropped a pi event these models don't accept: %s (%s)", event_type, problems
+        )
 
     async def _send(
         self, command: dict[str, Any], *, timeout: float | Literal["default"] | None = "default"
