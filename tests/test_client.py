@@ -326,13 +326,9 @@ async def test_stop_closes_channel_and_preserves_stderr(tmp_path):
 async def test_start_raises_on_immediate_exit_with_stderr(tmp_path):
     """Immediate process exit during ``start()`` raises RuntimeError with stderr and cleans up."""
     script = tmp_path / "crasher"
-    script.write_text(
-        f"#!{sys.executable}\n"
-        "import sys\n"
-        "sys.stderr.write('boom on boot\\n')\n"
-        "sys.stderr.flush()\n"
-        "sys.exit(2)\n"
-    )
+    # A shell script, not Python: start() watches only 0.1 s for an immediate exit, and a
+    # Python interpreter alone can take longer than that on a loaded machine.
+    script.write_text("#!/bin/sh\necho 'boom on boot' >&2\nexit 2\n")
     script.chmod(0o755)
     client = RpcClient(RpcClientOptions(cli_path=str(script)))
     with pytest.raises(RuntimeError, match=r"code 2.*boom on boot"):
