@@ -93,6 +93,11 @@ EventListener = Callable[[AgentSessionEvent], None]
 ExtensionUIHandler = Callable[[ExtensionUIRequest], Awaitable[None] | None]
 """Handles an extension UI request; may be sync or async (`async def`)."""
 
+# Largest stdout record read. stdiorpc's default (16 MiB) is too small: `get_messages`,
+# `get_entries` or `agent_end` of a long session with images can be bigger, and a dropped
+# response leaves its command waiting.
+_MAX_RECORD_BYTES = 512 * 1024 * 1024
+
 # Fire-and-forget methods: everything else (including methods these models don't know yet)
 # gets a cancel response when nobody answers it, so pi never waits for it.
 _FIRE_AND_FORGET_METHODS = frozenset({
@@ -156,6 +161,7 @@ class RpcClient:
             cwd=self._options.cwd,
             env=self._options.env,
             framing=Framing.NDJSON,
+            max_frame_bytes=_MAX_RECORD_BYTES,
             skip_non_json=True,
             on_skipped=self._on_skipped,
         )
@@ -611,6 +617,13 @@ class RpcClient:
 
     @staticmethod
     def _on_skipped(reason: str, preview: bytes) -> None:
+        if reason == "oversized":  # a dropped record can leave a command or waiter hanging
+            logger.warning(
+                "Dropped a pi record larger than %d bytes: %s",
+                _MAX_RECORD_BYTES,
+                preview.decode(errors="replace")[:200],
+            )
+            return
         logger.debug(
             "Ignoring non-JSON line (%s): %s",
             reason,

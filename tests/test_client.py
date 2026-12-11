@@ -484,3 +484,32 @@ def test_bash_command_model_carries_exclude_from_context():
         "command": "ls",
         "excludeFromContext": True,
     }
+
+
+async def test_records_larger_than_16_mib_arrive(tmp_path):
+    """Records over stdiorpc's default frame limit (16 MiB) were dropped: commands timed out."""
+    script = tmp_path / "big_pi"
+    script.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        "for line in sys.stdin:\n"
+        "    cmd = json.loads(line)\n"
+        "    msg = {'role': 'user', 'content': 'x' * (17 * 1024 * 1024), 'timestamp': 1}\n"
+        "    reply = {'id': cmd['id'], 'type': 'response', 'command': cmd['type'],\n"
+        "             'success': True, 'data': {'messages': [msg]}}\n"
+        "    sys.stdout.write(json.dumps(reply) + '\\n')\n"
+        "    sys.stdout.flush()\n"
+    )
+    script.chmod(0o755)
+    options = RpcClientOptions(cli_path=str(script), response_timeout=10)
+    async with RpcClient(options) as client:
+        [message] = await client.get_messages()
+    assert len(message.content) == 17 * 1024 * 1024
+
+
+def test_a_record_dropped_for_its_size_is_reported(caplog: pytest.LogCaptureFixture):
+    with caplog.at_level("WARNING"):
+        RpcClient._on_skipped("non_json", b"banner")
+        RpcClient._on_skipped("oversized", b'{"type": "response"')
+    assert "banner" not in caplog.text
+    assert "Dropped a pi record larger than" in caplog.text
