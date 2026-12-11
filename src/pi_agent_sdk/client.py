@@ -85,7 +85,7 @@ class RpcClientOptions:
 
     `prompt`, `bash` and `compact` answer only when their work is done: they wait as long
     as pi works on them (cancel with `abort_bash()` / `abort()`, or bound the wait with
-    `asyncio.timeout()`). If pi exits, they fail at once.
+    `asyncio.timeout()`). If pi exits, they fail at once, like waits for `agent_settled`.
     """
 
 
@@ -125,6 +125,10 @@ class RpcClient:
         self._ui_handlers: list[ExtensionUIHandler] = []
         self._ui_tasks: set[asyncio.Task[None]] = set()
         self._pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
+        # Waiters for `agent_settled` (wait_for_idle, collect_events, prompt_and_wait):
+        # failed like pending requests when pi exits, a cut-short run never settles.
+        self._settle_waiters: set[asyncio.Future[None]] = set()
+        self._exit_error: str | None = None  # why pi is gone (unexpected exit)
         self._request_id = 0
         self._stderr = ""
         self._reader_task: asyncio.Task[None] | None = None
@@ -146,6 +150,7 @@ class RpcClient:
         cmd_args.extend(self._options.args)
 
         self._stderr = ""
+        self._exit_error = None
         self._channel = StdioChannel.spawn(
             cmd_args,
             cwd=self._options.cwd,
@@ -190,11 +195,8 @@ class RpcClient:
                 task.cancel()
             await asyncio.gather(*ui_tasks, return_exceptions=True)
 
-            # Reject all pending requests
-            for fut in self._pending.values():
-                if not fut.done():
-                    fut.set_exception(RpcError("Client stopped"))
-            self._pending.clear()
+            # Reject all pending requests and waiters
+            self._fail_waiters("Client stopped")
 
     async def __aenter__(self) -> Self:
         await self.start()
@@ -508,7 +510,8 @@ class RpcClient:
         """Wait for the agent to settle (`agent_settled` event).
 
         `agent_end` only ends one low-level run: retries, compaction recovery and
-        queued messages can follow. Call this only while a run is active.
+        queued messages can follow. Call this only while a run is active. Raises
+        `RpcError` at once if pi exits.
         """
         fut: asyncio.Future[None] = asyncio.get_running_loop().create_future()
 
@@ -516,6 +519,7 @@ class RpcClient:
             if event.type == "agent_settled" and not fut.done():
                 fut.set_result(None)
 
+        self._add_settle_waiter(fut)
         unsub = self.on_event(_listener)
         try:
             await asyncio.wait_for(fut, timeout=timeout)
@@ -525,9 +529,13 @@ class RpcClient:
             ) from None
         finally:
             unsub()
+            self._settle_waiters.discard(fut)
 
     async def collect_events(self, timeout: float = 60.0) -> list[AgentSessionEvent]:
-        """Collect validated events until the agent settles (`agent_settled`)."""
+        """Collect validated events until the agent settles (`agent_settled`).
+
+        Raises `RpcError` at once if pi exits.
+        """
         return await self._collect_until_settled(timeout, None)
 
     async def _collect_until_settled(
@@ -541,6 +549,7 @@ class RpcClient:
             if event.type == "agent_settled" and not fut.done():
                 fut.set_result(None)
 
+        self._add_settle_waiter(fut)
         unsub = self.on_event(_listener)
         try:
             await asyncio.wait_for(asyncio.shield(fut), timeout=timeout)
@@ -548,7 +557,21 @@ class RpcClient:
             raise TimeoutError(f"Timeout collecting events. Stderr: {self.stderr}") from None
         finally:
             unsub()
+            self._settle_waiters.discard(fut)
         return events
+
+    def _add_settle_waiter(self, fut: asyncio.Future[None]) -> None:
+        if self._exit_error is not None:
+            raise RpcError(self._exit_error)
+        self._settle_waiters.add(fut)
+
+    def _fail_waiters(self, msg: str) -> None:
+        """Fail pending requests and `agent_settled` waiters: pi won't answer them."""
+        for fut in [*self._pending.values(), *self._settle_waiters]:
+            if not fut.done():
+                fut.set_exception(RpcError(msg))
+        self._pending.clear()
+        self._settle_waiters.clear()
 
     async def prompt_and_wait(
         self,
@@ -604,16 +627,14 @@ class RpcClient:
                 self._handle_frame(frame)
             except Exception:  # one bad record must not stop the reader
                 logger.exception("Failed to handle a pi record: %s", frame[:200])
-        # Unexpected EOF (not triggered by stop()): fail pending requests promptly.
-        if self._channel is channel and self._pending:
-            msg = (
+        # Unexpected EOF (not triggered by stop()): fail pending requests and waiters
+        # promptly, and later commands and waits at once.
+        if self._channel is channel:
+            self._exit_error = (
                 f"Agent process exited unexpectedly (code={channel.returncode}). "
                 f"Stderr: {self.stderr}"
             )
-            for fut in self._pending.values():
-                if not fut.done():
-                    fut.set_exception(RpcError(msg))
-            self._pending.clear()
+            self._fail_waiters(self._exit_error)
 
     def _handle_frame(self, frame: bytes | str) -> None:
         raw = frame.encode() if isinstance(frame, str) else frame
@@ -739,6 +760,8 @@ class RpcClient:
         if self._channel is None:
             msg = "Client not started"
             raise RuntimeError(msg)
+        if self._exit_error is not None:
+            raise RpcError(self._exit_error)
 
         self._request_id += 1
         req_id = f"req_{self._request_id}"

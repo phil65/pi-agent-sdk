@@ -131,6 +131,10 @@ for line in sys.stdin:
             out({**reply, "data": {"disposition": "handled"}})
         case "prompt" if cmd["message"] == "/crash":
             sys.exit(3)
+        case "prompt" if cmd["message"] == "crash mid-run":
+            out({**reply, "data": {"disposition": "started"}})
+            out({"type": "agent_start"})
+            sys.exit(4)
         case "prompt" if cmd["message"].startswith("/"):
             out({**reply, "data": {"disposition": "handled"}})
         case "prompt":
@@ -259,6 +263,32 @@ async def test_a_prompt_fails_at_once_when_pi_exits(client: RpcClient):
     with pytest.raises(RpcError, match="exited unexpectedly"):
         async with asyncio.timeout(5):
             await client.prompt("/crash")
+
+
+async def test_waiting_for_a_run_fails_at_once_when_pi_exits(tmp_path):
+    """A run cut short by pi's exit never settles: waiters must not sit out their timeout."""
+    async with RpcClient(fake_pi_options(tmp_path)) as client:
+        with pytest.raises(RpcError, match="exited unexpectedly"):
+            async with asyncio.timeout(5):
+                await client.prompt_and_wait("crash mid-run", timeout=30)
+        # Later waits and commands fail at once too, instead of waiting for a dead process.
+        for wait in (client.wait_for_idle(timeout=30), client.collect_events(timeout=30)):
+            with pytest.raises(RpcError, match="exited unexpectedly"):
+                async with asyncio.timeout(5):
+                    await wait
+        with pytest.raises(RpcError, match="exited unexpectedly"):
+            async with asyncio.timeout(5):
+                await client.prompt("hi")
+
+
+async def test_a_waiter_started_before_the_run_fails_when_pi_exits(tmp_path):
+    async with RpcClient(fake_pi_options(tmp_path)) as client:
+        idle = asyncio.create_task(client.wait_for_idle(timeout=30))
+        await asyncio.sleep(0)
+        assert await client.prompt("crash mid-run") == "started"
+        with pytest.raises(RpcError, match="exited unexpectedly"):
+            async with asyncio.timeout(5):
+                await idle
 
 
 async def test_bash_streams_updates_and_excludes_from_context(client: RpcClient):

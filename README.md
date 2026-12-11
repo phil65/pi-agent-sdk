@@ -98,7 +98,9 @@ What you get:
 - **Timeouts**: commands wait `RpcClientOptions.response_timeout` (30 s) for their response;
   `prompt`, `bash` and `compact` answer when done (a prompt for an extension command answers
   when the command finished) and wait as long as pi works on them. Bound them with
-  `asyncio.timeout()`; `prompt_and_wait(timeout=...)` bounds the whole call.
+  `asyncio.timeout()`; `prompt_and_wait(timeout=...)` bounds the whole call. If pi exits,
+  pending commands and waits for `agent_settled` fail at once with `RpcError`, and so do later
+  ones (`stop()` and `start()` again to restart pi).
 
 ## Extension UI
 
