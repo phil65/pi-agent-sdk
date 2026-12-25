@@ -1,7 +1,9 @@
 """The client against a fake `pi --mode rpc` speaking the pi 1.9 wire format."""
 
 import asyncio
+import gc
 import json
+import os
 import sys
 import textwrap
 
@@ -645,3 +647,59 @@ async def test_unparsable_response_for_pending_request_fails_promptly(
     assert "Failed to parse response for req_1" in caplog.text
     with pytest.raises(RpcError, match="Failed to parse response for req_1"):
         await fut
+
+
+def test_options_repr_hides_env():
+    """API keys passed in ``env`` must not leak into ``repr(RpcClientOptions)``."""
+    options = RpcClientOptions(env={"ANTHROPIC_API_KEY": "sk-ant-secret"})
+    rendered = repr(options)
+    assert "sk-ant-secret" not in rendered
+    assert "ANTHROPIC_API_KEY" not in rendered
+
+
+async def test_cancelling_start_stops_the_spawned_process(tmp_path):
+    """Cancelling ``start()`` during its startup check must not leave pi running."""
+    pidfile = tmp_path / "pid"
+    script = tmp_path / "sleeper"
+    script.write_text(
+        f"#!{sys.executable}\n"
+        "import os, sys\n"
+        "open(os.environ['PIDFILE'], 'w').write(str(os.getpid()))\n"
+        "sys.stdin.read()\n"
+    )
+    script.chmod(0o755)
+    client = RpcClient(RpcClientOptions(cli_path=str(script), env={"PIDFILE": str(pidfile)}))
+
+    task = asyncio.create_task(client.start())
+    while not (pidfile.exists() and pidfile.read_text()):
+        await asyncio.sleep(0.005)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    pid = int(pidfile.read_text())
+    assert client._channel is None
+    assert client._reader_task is None
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
+
+    # Client can be started again cleanly after a cancelled start().
+    await client.start()
+    await client.stop()
+
+
+async def test_prompt_and_wait_does_not_leak_future_exception_on_early_exit(client: RpcClient):
+    """Exiting before answering ``prompt_and_wait()`` must not log an unretrieved future."""
+    loop = asyncio.get_running_loop()
+    loop_errors: list[dict[str, object]] = []
+    previous_handler = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _loop, context: loop_errors.append(context))
+    try:
+        with pytest.raises(RpcError, match="exited unexpectedly"):
+            await client.prompt_and_wait("/crash", timeout=5)
+        await asyncio.sleep(0.05)
+        gc.collect()
+        await asyncio.sleep(0)
+    finally:
+        loop.set_exception_handler(previous_handler)
+    assert loop_errors == []
