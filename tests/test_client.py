@@ -137,9 +137,16 @@ for line in sys.stdin:
             out({**reply, "data": {"disposition": "started"}})
             out({"type": "agent_start"})
             sys.exit(4)
+        case "prompt" if cmd["message"] == "/own run":  # an extension command that prompts
+            for event in [*RUN, {"type": "queue_update", "steering": [], "followUp": []}]:
+                out(event)
+            out({**reply, "data": {"disposition": "handled"}})
         case "prompt" if cmd["message"].startswith("/"):
             out({**reply, "data": {"disposition": "handled"}})
         case "prompt":
+            if cmd["message"] == "early":  # held back until the run before has settled
+                out(RUN[-1])
+                out({"type": "compaction_start", "reason": "threshold"})
             out({**reply, "data": {"disposition": "started"}})
             for event in RUN:
                 out(event)
@@ -208,6 +215,17 @@ async def test_prompt_and_wait_waits_for_agent_settled(client: RpcClient):
 
 async def test_prompt_and_wait_returns_when_prompt_is_handled(client: RpcClient):
     assert await client.prompt_and_wait("/compact", timeout=5) == []
+
+
+async def test_prompt_and_wait_ignores_the_end_of_the_run_before(client: RpcClient):
+    """The prompt can arrive after pi stopped streaming, but before its `agent_settled`."""
+    events = await client.prompt_and_wait("early", timeout=5)
+    assert [e.type for e in events] == ["compaction_start", *(e["type"] for e in RUN)]
+
+
+async def test_prompt_and_wait_returns_the_run_of_an_extension_command(client: RpcClient):
+    events = await client.prompt_and_wait("/own run", timeout=5)
+    assert [e.type for e in events] == [*(e["type"] for e in RUN), "queue_update"]
 
 
 async def test_dispositions(client: RpcClient):
