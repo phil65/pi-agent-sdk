@@ -1596,7 +1596,7 @@ class ForkMessageEntry(PiBaseModel):
 class ForkData(PiBaseModel):
     """Fork response data."""
 
-    text: str
+    text: str | None = None
     cancelled: bool
 
 
@@ -1609,7 +1609,7 @@ class ForkMessagesData(PiBaseModel):
 class LastAssistantTextData(PiBaseModel):
     """Last assistant text response data."""
 
-    text: str | None
+    text: str | None = None
 
 
 class MessagesData(PiBaseModel):

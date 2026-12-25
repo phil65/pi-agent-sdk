@@ -220,3 +220,21 @@ def test_get_logger_prefixes_and_sets_the_level():
     logger = get_logger("client", log_level="DEBUG")
     assert logger.name == "pi_agent_sdk.client"
     assert logger.level == logging.DEBUG
+
+
+async def test_omitted_optional_text_fields_in_responses(tmp_path):
+    """Pi drops ``undefined`` fields when serializing JSON (empty text or cancelled fork)."""
+    replies = {
+        "fork": {"cancelled": True},
+        "get_last_assistant_text": {},
+    }
+    script = tmp_path / "pi"
+    script.write_text(f"#!{sys.executable}\n" + textwrap.dedent(FAKE_PI))
+    script.chmod(0o755)
+    log_path = tmp_path / "commands.jsonl"
+    options = RpcClientOptions(cli_path=str(script), args=[str(log_path), json.dumps(replies)])
+    async with RpcClient(options) as c:
+        fork = await c.fork("e1")
+        assert fork.cancelled is True
+        assert fork.text is None
+        assert await c.get_last_assistant_text() is None
