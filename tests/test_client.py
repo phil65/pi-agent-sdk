@@ -552,3 +552,96 @@ async def test_session_commands_outlast_response_timeout_for_extension_dialogs(t
         assert await client.switch_session("/s.jsonl") is False
         assert (await client.fork("e1")).text == "forked"
         assert await client.clone() is False
+
+
+@pytest.mark.parametrize("depth", [100, 500])
+async def test_get_tree_handles_deeply_nested_sessions(tmp_path, depth: int):
+    """Sessions with >=99 entries exceed anyenv's JSON depth and Pydantic's recursion limits."""
+    script = tmp_path / "deep_tree_pi"
+    script.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        "n = int(os.environ['DEPTH'])\n"
+        "tree = '[]'\n"
+        "for i in reversed(range(n)):\n"
+        "    entry = {'type': 'session_info', 'id': f'e{i}',\n"
+        "             'parentId': f'e{i - 1}' if i else None,\n"
+        "             'timestamp': '2026-01-01T00:00:00.000Z', 'name': f'n{i}'}\n"
+        '    tree = \'[{"entry":%s,"children":%s}]\' % (json.dumps(entry), tree)\n'
+        "for line in sys.stdin:\n"
+        "    cmd = json.loads(line)\n"
+        '    reply = \'{"id":"%s","type":"response","command":"get_tree",\'\n'
+        '    reply += \'"success":true,"data":{"tree":%s,"leafId":"e%d"}}\'\n'
+        "    sys.stdout.write(reply % (cmd['id'], tree, n - 1) + '\\n')\n"
+        "    sys.stdout.flush()\n"
+    )
+    script.chmod(0o755)
+    options = RpcClientOptions(cli_path=str(script), env={"DEPTH": str(depth)}, response_timeout=2)
+    async with RpcClient(options) as client:
+        result = await client.get_tree()
+    assert result.leaf_id == f"e{depth - 1}"
+    count = 0
+    nodes = result.tree
+    while nodes:
+        assert nodes[0].entry.id == f"e{count}"
+        count += 1
+        nodes = nodes[0].children
+    assert count == depth
+
+
+async def test_records_with_lone_surrogates_are_decoded_with_replacement(tmp_path):
+    """Lone surrogates from pi's JSON.stringify must not drop events or time out responses."""
+    script = tmp_path / "surrogate_pi"
+    script.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        "def out(obj):\n"
+        "    sys.stdout.write(json.dumps(obj) + '\\n')\n"
+        "    sys.stdout.flush()\n"
+        "for line in sys.stdin:\n"
+        "    cmd = json.loads(line)\n"
+        "    reply = {'id': cmd['id'], 'type': 'response', 'command': cmd['type'],\n"
+        "             'success': True}\n"
+        "    if cmd['type'] == 'get_commands':\n"
+        "        out({**reply, 'data': {'commands': [{\n"
+        "            'name': 't', 'description': 'ok 😀 ' + '\\ud83d...', 'source': 'prompt',\n"
+        "            'sourceInfo': {'path': 'p', 'source': 'local',\n"
+        "                           'scope': 'user', 'origin': 'top-level'},\n"
+        "        }]}})\n"
+        "    elif cmd['type'] == 'prompt':\n"
+        "        out({**reply, 'data': {'disposition': 'started'}})\n"
+        "        out({'type': 'agent_start'})\n"
+        "        out({'type': 'agent_end', 'willRetry': False, 'messages': [\n"
+        "            {'role': 'user', 'content': cmd['message'], 'timestamp': 1}]})\n"
+        "        out({'type': 'agent_settled', 'aborted': False})\n"
+        "    elif cmd['type'] == 'get_messages':\n"
+        "        out({**reply, 'data': {'messages': [\n"
+        "            {'role': 'user', 'content': 'hi \\udcff', 'timestamp': 1}]}})\n"
+    )
+    script.chmod(0o755)
+    async with RpcClient(RpcClientOptions(cli_path=str(script), response_timeout=2)) as client:
+        events = await client.prompt_and_wait("hi \udcff", timeout=2)
+        assert [e.type for e in events] == ["agent_start", "agent_end", "agent_settled"]
+        assert isinstance(events[1], AgentEndEvent)
+        assert events[1].messages[0].content == "hi \ufffd"
+
+        [msg] = await client.get_messages()
+        assert msg.content == "hi \ufffd"
+
+        [cmd] = await client.get_commands()
+        assert cmd.description == "ok 😀 \ufffd..."
+
+
+async def test_unparsable_response_for_pending_request_fails_promptly(
+    caplog: pytest.LogCaptureFixture,
+):
+    """A malformed response matching a pending request fails that request with RpcError."""
+    client = RpcClient()
+    fut: asyncio.Future[dict[str, object]] = asyncio.get_running_loop().create_future()
+    client._pending["req_1"] = fut
+    with caplog.at_level("WARNING"):
+        client._handle_frame(b'{"id": "req_1", "type": "response", "data": {broken')
+    assert "req_1" not in client._pending
+    assert "Failed to parse response for req_1" in caplog.text
+    with pytest.raises(RpcError, match="Failed to parse response for req_1"):
+        await fut
