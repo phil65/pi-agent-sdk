@@ -78,7 +78,7 @@ class RpcClientOptions:
 
     cli_path: str = "pi"
     cwd: str | None = None
-    env: dict[str, str] | None = None
+    env: dict[str, str] | None = field(default=None, repr=False)
     provider: str | None = None
     model: str | None = None
     args: list[str] = field(default_factory=list)
@@ -171,10 +171,14 @@ class RpcClient:
             skip_non_json=True,
             on_skipped=self._on_skipped,
         )
-        # Start background task for reading JSONL frames from stdout
-        self._reader_task = asyncio.create_task(self._read_stdout())
-        # Brief wait to detect immediate exit
-        await asyncio.sleep(0.1)
+        try:
+            # Start background task for reading JSONL frames from stdout
+            self._reader_task = asyncio.create_task(self._read_stdout())
+            # Brief wait to detect immediate exit
+            await asyncio.sleep(0.1)
+        except BaseException:
+            await self.stop()
+            raise
         if self._channel.returncode is not None:
             returncode = self._channel.returncode
             await self.stop()
@@ -603,17 +607,20 @@ class RpcClient:
         deadline = loop.time() + timeout
         done: asyncio.Future[None] = loop.create_future()
         collect_task = asyncio.create_task(self._collect_until_settled(timeout, done))
-        await asyncio.sleep(0)  # subscribe before sending
         try:
+            await asyncio.sleep(0)  # subscribe before sending
             async with asyncio.timeout_at(deadline):
                 disposition = await self.prompt(message, images)
-        except TimeoutError:
-            collect_task.cancel()
-            raise TimeoutError(
-                f"Timeout waiting for response to prompt. Stderr: {self.stderr}"
-            ) from None
-        except BaseException:
-            collect_task.cancel()
+        except BaseException as exc:
+            if not collect_task.done():
+                collect_task.cancel()
+            await asyncio.gather(collect_task, return_exceptions=True)
+            if done.done() and not done.cancelled():
+                done.exception()
+            if isinstance(exc, TimeoutError):
+                raise TimeoutError(
+                    f"Timeout waiting for response to prompt. Stderr: {self.stderr}"
+                ) from None
             raise
         if disposition == "handled" and not done.done():
             done.set_result(None)
