@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 import inspect
 import json
 import logging
+import re
 from typing import TYPE_CHECKING, Any, Literal, Self, overload
 
 import anyenv
@@ -47,6 +48,7 @@ from pi_agent_sdk.models import (
     RpcSessionState,
     RpcSlashCommand,
     SessionStats,
+    SessionTreeNode,
     SwitchSessionData,
     TreeData,
 )
@@ -98,6 +100,9 @@ ExtensionUIHandler = Callable[[ExtensionUIRequest], Awaitable[None] | None]
 # `get_entries` or `agent_end` of a long session with images can be bigger, and a dropped
 # response leaves its command waiting.
 _MAX_RECORD_BYTES = 512 * 1024 * 1024
+
+_LONE_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
+_PENDING_ID_RE = re.compile(rb'"id"\s*:\s*"([^"]+)"')
 
 # Fire-and-forget methods: everything else (including methods these models don't know yet)
 # gets a cancel response when nobody answers it, so pi never waits for it.
@@ -482,7 +487,7 @@ class RpcClient:
     async def get_tree(self) -> TreeData:
         """Get the session tree and the current leaf."""
         resp = await self._send({"type": "get_tree"})
-        return TreeData.model_validate(self._get_data(resp))
+        return _validate_tree_data(self._get_data(resp))
 
     async def get_fork_messages(self) -> list[ForkMessageEntry]:
         """Get messages available for forking."""
@@ -660,8 +665,11 @@ class RpcClient:
         # Fast-path pending responses without allocating an intermediate dict for every event.
         if self._pending and b'"response"' in raw:
             try:
-                data = anyenv.load_json(raw, return_type=dict)
-            except anyenv.JsonLoadError, TypeError:  # TypeError: JSON, but no object
+                data = _load_json_object(raw)
+            except json.JSONDecodeError as exc:
+                self._fail_unparsable_response(raw, exc)
+                return
+            if data is None:
                 logger.debug("Ignoring a line that is no JSON object: %s", raw[:200])
                 return
             if data.get("type") == "response" and (req_id := data.get("id")) in self._pending:
@@ -674,8 +682,10 @@ class RpcClient:
         try:
             event = AgentSessionEventAdapter.validate_json(raw)
         except ValidationError as e:
-            self._handle_non_event(raw, e)
-            return
+            recovered = self._handle_non_event(raw, e)
+            if recovered is None:
+                return
+            event = recovered
 
         for listener in list(self._event_listeners):  # listeners may unsubscribe
             try:
@@ -683,16 +693,36 @@ class RpcClient:
             except Exception:
                 logger.exception("Event listener error")
 
-    def _handle_non_event(self, raw: bytes, error: ValidationError) -> None:
-        """Dispatch an extension UI request, or log a record these models don't accept."""
-        if error.errors() and error.errors()[0]["type"] == "json_invalid":
-            logger.debug("Ignoring non-JSON line: %s", raw[:200])
+    def _fail_unparsable_response(self, raw: bytes, exc: Exception) -> None:
+        """Fail the pending request if an unparsable line appears to be its response."""
+        match = _PENDING_ID_RE.search(raw)
+        req_id = match.group(1).decode("utf-8", errors="replace") if match else None
+        if req_id is not None and req_id in self._pending:
+            msg = f"Failed to parse response for {req_id}: {exc}"
+            logger.warning("%s (preview: %s)", msg, raw[:200].decode("utf-8", errors="replace"))
+            fut = self._pending.pop(req_id)
+            if not fut.done():
+                fut.set_exception(RpcError(msg))
             return
+        logger.debug("Ignoring a line that is no JSON object: %s", raw[:200])
+
+    def _handle_non_event(self, raw: bytes, error: ValidationError) -> AgentSessionEvent | None:
+        """Recover a valid event via fallback JSON, dispatch UI requests, or log dropped records."""
+        is_json_invalid = bool(error.errors() and error.errors()[0]["type"] == "json_invalid")
         try:
-            record = anyenv.load_json(raw, return_type=dict)
-        except anyenv.JsonLoadError, TypeError:
+            record = _load_json_object(raw)
+        except json.JSONDecodeError:
+            logger.debug("Ignoring non-JSON line: %s", raw[:200])
+            return None
+        if record is None:
             logger.debug("Ignoring a line that is no JSON object: %s", raw[:200])
-            return
+            return None
+        if is_json_invalid:
+            # Fast JSON parser rejected valid-for-stdlib JSON (e.g. lone surrogates, deep tree).
+            try:
+                return AgentSessionEventAdapter.validate_python(record)
+            except ValidationError as fallback_error:
+                error = fallback_error
         if (event_type := record.get("type")) == "response":
             # Nobody waits for it: its request timed out, or pi could not parse a command
             if record.get("success") is False:
@@ -701,16 +731,17 @@ class RpcClient:
                 )
             else:
                 logger.debug("Ignoring a late response to %s", record.get("command"))
-            return
+            return None
         if event_type == "extension_ui_request":
             self._handle_ui_request(record)
-            return
+            return None
         # A newer pi than these models know: say so, a dropped event can hang a waiter
         logger.warning(
             "Dropped a pi event these models don't accept: %s (%s)",
             event_type,
             _summarize(error),
         )
+        return None
 
     def _handle_ui_request(self, record: dict[str, Any]) -> None:
         """Pass an extension UI request to the handlers, or cancel a dialog nobody takes."""
@@ -821,6 +852,79 @@ class RpcClient:
         if not response.get("success"):
             raise RpcError(response.get("error", "Unknown RPC error"))
         return response.get("data") or {}
+
+
+def _replace_lone_surrogates(root: dict[str, Any]) -> dict[str, Any]:
+    """Replace lone UTF-16 surrogates with U+FFFD throughout a decoded JSON object."""
+    stack: list[Any] = [root]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, dict):
+            renames: list[tuple[str, str]] = []
+            for key, val in current.items():
+                if isinstance(key, str) and not key.isascii():
+                    cleaned_key = _LONE_SURROGATE_RE.sub("\ufffd", key)
+                    if cleaned_key != key:
+                        renames.append((key, cleaned_key))
+                if isinstance(val, str):
+                    if not val.isascii():
+                        cleaned = _LONE_SURROGATE_RE.sub("\ufffd", val)
+                        if cleaned != val:
+                            current[key] = cleaned
+                elif isinstance(val, (dict, list)):
+                    stack.append(val)
+            for old_key, new_key in renames:
+                current[new_key] = current.pop(old_key)
+        elif isinstance(current, list):
+            for idx, item in enumerate(current):
+                if isinstance(item, str):
+                    if not item.isascii():
+                        cleaned = _LONE_SURROGATE_RE.sub("\ufffd", item)
+                        if cleaned != item:
+                            current[idx] = cleaned
+                elif isinstance(item, (dict, list)):
+                    stack.append(item)
+    return root
+
+
+def _load_json_object(raw: bytes) -> dict[str, Any] | None:
+    """Parse a JSON object, falling back to stdlib ``json.loads`` for deep/surrogate payloads.
+
+    Returns ``None`` if ``raw`` is valid JSON but not an object (array, scalar, null).
+    Raises ``json.JSONDecodeError`` if ``raw`` is not valid JSON.
+    """
+    try:
+        return anyenv.load_json(raw, return_type=dict)
+    except TypeError:
+        return None
+    except anyenv.JsonLoadError:
+        loaded = json.loads(raw.decode("utf-8", errors="replace"))
+        if not isinstance(loaded, dict):
+            return None
+        if b"\\u" in raw:
+            _replace_lone_surrogates(loaded)
+        return loaded
+
+
+def _validate_tree_data(data: Any) -> TreeData:
+    """Validate ``get_tree`` response data iteratively to avoid Pydantic's recursion limit."""
+    if not isinstance(data, dict) or not isinstance(raw_tree := data.get("tree"), list):
+        return TreeData.model_validate(data)
+    tree_data = TreeData.model_validate({**data, "tree": []})
+    stack: list[tuple[list[SessionTreeNode], list[Any]]] = [(tree_data.tree, raw_tree)]
+    while stack:
+        target, raw_nodes = stack.pop()
+        for raw_node in raw_nodes:
+            if not isinstance(raw_node, dict) or not isinstance(
+                raw_children := raw_node.get("children"), list
+            ):
+                SessionTreeNode.model_validate(raw_node)
+                continue
+            node = SessionTreeNode.model_validate({**raw_node, "children": []})
+            target.append(node)
+            if raw_children:
+                stack.append((node.children, raw_children))
+    return tree_data
 
 
 def _summarize(error: ValidationError) -> str:
