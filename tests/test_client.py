@@ -513,3 +513,42 @@ def test_a_record_dropped_for_its_size_is_reported(caplog: pytest.LogCaptureFixt
         RpcClient._on_skipped("oversized", b'{"type": "response"')
     assert "banner" not in caplog.text
     assert "Dropped a pi record larger than" in caplog.text
+
+
+async def test_session_commands_outlast_response_timeout_for_extension_dialogs(tmp_path):
+    """Session switch/fork commands wait for extension UI dialogs past response_timeout."""
+    script = tmp_path / "dialog_pi"
+    script.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        "pending = None\n"
+        "def out(obj):\n"
+        "    sys.stdout.write(json.dumps(obj) + '\\n')\n"
+        "    sys.stdout.flush()\n"
+        "for line in sys.stdin:\n"
+        "    cmd = json.loads(line)\n"
+        "    if cmd['type'] in ('new_session', 'switch_session', 'fork', 'clone'):\n"
+        "        pending = cmd\n"
+        "        out({'type': 'extension_ui_request', 'id': 'ui_' + cmd['id'],\n"
+        "             'method': 'confirm', 'title': 'Proceed?', 'message': '?'})\n"
+        "    elif cmd['type'] == 'extension_ui_response' and pending is not None:\n"
+        "        data = {'cancelled': False}\n"
+        "        if pending['type'] == 'fork':\n"
+        "            data['text'] = 'forked'\n"
+        "        out({'id': pending['id'], 'type': 'response', 'command': pending['type'],\n"
+        "             'success': True, 'data': data})\n"
+        "        pending = None\n"
+    )
+    script.chmod(0o755)
+    options = RpcClientOptions(cli_path=str(script), response_timeout=0.1)
+    async with RpcClient(options) as client:
+
+        async def slow_confirm(req):
+            await asyncio.sleep(0.25)
+            await client.respond_extension_ui(req.id, confirmed=True)
+
+        client.on_extension_ui_request(slow_confirm)
+        assert await client.new_session() is False
+        assert await client.switch_session("/s.jsonl") is False
+        assert (await client.fork("e1")).text == "forked"
+        assert await client.clone() is False
