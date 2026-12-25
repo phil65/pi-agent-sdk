@@ -265,6 +265,31 @@ async def test_a_prompt_fails_at_once_when_pi_exits(client: RpcClient):
             await client.prompt("/crash")
 
 
+@pytest.mark.parametrize("simulated", [False, True])
+async def test_a_command_pi_does_not_read_fails(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, *, simulated: bool
+):
+    """The same with stdiorpc 0.2.0 and with later versions, which raise a `TimeoutError`."""
+    script = tmp_path / "pi"
+    script.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(60)\n")
+    script.chmod(0o755)
+    async with RpcClient(RpcClientOptions(cli_path=str(script))) as client:
+        channel = client._channel
+        assert channel is not None
+        flush = channel.flush
+
+        async def give_up_early(timeout: float = 0.0) -> None:
+            if simulated:
+                msg = "Flush timed out"
+                raise TimeoutError(msg)
+            await flush(timeout=0.05)
+
+        monkeypatch.setattr(channel, "flush", give_up_early)
+        with pytest.raises(RpcError, match="while sending bash: Flush timed out"):
+            await client.bash("x" * 1_000_000)
+        assert not client._pending
+
+
 async def test_waiting_for_a_run_fails_at_once_when_pi_exits(tmp_path):
     """A run cut short by pi's exit never settles: waiters must not sit out their timeout."""
     async with RpcClient(fake_pi_options(tmp_path)) as client:

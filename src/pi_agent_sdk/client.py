@@ -811,6 +811,9 @@ class RpcClient:
             await channel.send(payload, flush=True)
         except ChannelClosedError as exc:
             raise RpcError(f"Channel closed while sending {record.get('type')}: {exc}") from exc
+        except TimeoutError as exc:
+            # pi reads nothing for 5 seconds. Up to stdiorpc 0.2.0 a ChannelClosedError, too.
+            raise RpcError(f"Timeout while sending {record.get('type')}: {exc}") from exc
 
     @staticmethod
     def _get_data(response: dict[str, Any]) -> Any:
