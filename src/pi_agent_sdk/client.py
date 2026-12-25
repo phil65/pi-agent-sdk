@@ -83,7 +83,8 @@ class RpcClientOptions:
     response_timeout: float = 30.0
     """Seconds to wait for a command's response.
 
-    `prompt`, `bash` and `compact` answer only when their work is done: they wait as long
+    `prompt`, `bash`, `compact`, `new_session`, `switch_session`, `fork` and `clone`
+    answer only when their work (and any extension UI dialogs) is done: they wait as long
     as pi works on them (cancel with `abort_bash()` / `abort()`, or bound the wait with
     `asyncio.timeout()`). If pi exits, they fail at once, like waits for `agent_settled`.
     """
@@ -355,7 +356,7 @@ class RpcClient:
         payload: dict[str, Any] = {"type": "new_session"}
         if parent_session:
             payload["parentSession"] = parent_session
-        resp = await self._send(payload)
+        resp = await self._send(payload, timeout=None)
         return bool(self._get_data(resp).get("cancelled", False))
 
     async def get_state(self) -> RpcSessionState:
@@ -455,17 +456,19 @@ class RpcClient:
 
     async def switch_session(self, session_path: str) -> bool:
         """Switch to a different session file. Returns True if cancelled."""
-        resp = await self._send({"type": "switch_session", "sessionPath": session_path})
+        resp = await self._send(
+            {"type": "switch_session", "sessionPath": session_path}, timeout=None
+        )
         return SwitchSessionData.model_validate(self._get_data(resp)).cancelled
 
     async def fork(self, entry_id: str) -> ForkData:
         """Fork from a specific message."""
-        resp = await self._send({"type": "fork", "entryId": entry_id})
+        resp = await self._send({"type": "fork", "entryId": entry_id}, timeout=None)
         return ForkData.model_validate(self._get_data(resp))
 
     async def clone(self) -> bool:
         """Clone the current session. Returns True if cancelled by an extension."""
-        resp = await self._send({"type": "clone"})
+        resp = await self._send({"type": "clone"}, timeout=None)
         return CloneData.model_validate(self._get_data(resp)).cancelled
 
     async def get_entries(self, since: str | None = None) -> EntriesData:
