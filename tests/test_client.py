@@ -14,6 +14,7 @@ from pi_agent_sdk.models import (
     AgentEndEvent,
     AgentSessionEventAdapter,
     AgentSettledEvent,
+    ExtensionUIRequest,
     LabelEntry,
     MessageUpdateEvent,
     RpcBashCommand,
@@ -392,6 +393,126 @@ async def test_bash_streams_updates_and_excludes_from_context(client: RpcClient)
 )
 def test_session_events_validate(record):
     assert AgentSessionEventAdapter.validate_python(record).type == record["type"]
+
+
+async def test_stop_and_restart_wait_for_the_previous_stop(client: RpcClient, monkeypatch):
+    """The old process must finish closing before a second stop returns or a new pi starts."""
+    closing = asyncio.Event()
+    release = asyncio.Event()
+    channel = client._channel
+    assert channel is not None
+    close = channel.close
+
+    async def slow_close(**kwargs):
+        closing.set()
+        await release.wait()
+        return await close(**kwargs)
+
+    monkeypatch.setattr(channel, "close", slow_close)
+    first = asyncio.create_task(client.stop())
+    await closing.wait()
+    second = asyncio.create_task(client.stop())
+    restart = asyncio.create_task(client.start())
+    try:
+        await asyncio.sleep(0)  # let both tasks run
+        assert not second.done()
+        assert client._channel is None
+    finally:
+        release.set()
+        await asyncio.gather(first, second, restart)
+    assert await client.steer("hi") == "queued"
+
+
+@pytest.mark.parametrize("nested", ["await", "task", "shield"])
+@pytest.mark.parametrize("handler_type", ["async", "returns a task"])
+async def test_cancelled_ui_handler_can_call_stop_during_shutdown(
+    client: RpcClient, handler_type: str, nested: str
+):
+    """``stop()`` waits for the handler, so the handler's own ``stop()`` can't wait for it."""
+    started = asyncio.Event()
+
+    async def handler(request: ExtensionUIRequest) -> None:
+        try:
+            started.set()
+            await asyncio.Future()
+        finally:
+            if nested == "task":
+                await asyncio.create_task(client.stop())
+            elif nested == "shield":
+                await asyncio.shield(client.stop())
+            else:
+                await client.stop()
+
+    if handler_type == "async":
+        client.on_extension_ui_request(handler)
+    else:
+        client.on_extension_ui_request(lambda request: asyncio.create_task(handler(request)))
+    client._handle_ui_request({"type": "extension_ui_request", "id": "ui_1", "method": "notify"})
+    await started.wait()
+    async with asyncio.timeout(5):
+        await client.stop()
+    await client.start()  # the lock is free again
+    assert await client.steer("hi") == "queued"
+
+
+@pytest.mark.parametrize("handler_type", ["async", "returns a task"])
+@pytest.mark.parametrize("nested", ["await", "task"])
+async def test_ui_handler_can_stop_and_restart_the_client(
+    client: RpcClient, handler_type: str, nested: str
+):
+    done = asyncio.Event()
+
+    async def handler(request: ExtensionUIRequest) -> None:
+        await (asyncio.create_task(client.stop()) if nested == "task" else client.stop())
+        await client.start()
+        done.set()
+
+    if handler_type == "async":
+        client.on_extension_ui_request(handler)
+    else:
+        client.on_extension_ui_request(lambda request: asyncio.create_task(handler(request)))
+    client._handle_ui_request({"type": "extension_ui_request", "id": "ui_1", "method": "notify"})
+    async with asyncio.timeout(5):
+        await done.wait()
+    assert await client.steer("hi") == "queued"
+
+
+async def test_task_of_a_finished_ui_handler_waits_for_a_running_stop(
+    client: RpcClient, monkeypatch
+):
+    go = asyncio.Event()
+    closing = asyncio.Event()
+    release = asyncio.Event()
+    workers: list[asyncio.Task[None]] = []
+    channel = client._channel
+    assert channel is not None
+    close = channel.close
+
+    async def slow_close(**kwargs):
+        closing.set()
+        await release.wait()
+        return await close(**kwargs)
+
+    async def worker() -> None:
+        await go.wait()
+        await client.stop()
+
+    async def handler(request: ExtensionUIRequest) -> None:
+        workers.append(asyncio.create_task(worker()))
+
+    monkeypatch.setattr(channel, "close", slow_close)
+    client.on_extension_ui_request(handler)
+    client._handle_ui_request({"type": "extension_ui_request", "id": "ui_1", "method": "notify"})
+    await asyncio.gather(*client._ui_tasks)
+    first = asyncio.create_task(client.stop())
+    await closing.wait()
+    go.set()
+    try:
+        await asyncio.sleep(0.05)
+        assert not workers[0].done()
+    finally:
+        release.set()
+        await asyncio.gather(first, *workers)
 
 
 async def test_stop_closes_channel_and_preserves_stderr(tmp_path):

@@ -9,8 +9,9 @@ Communication uses JSONL over stdin/stdout.
 __lazy_modules__ = ["anyenv"]
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Coroutine
 import contextlib
+from contextvars import Context, ContextVar, copy_context
 from dataclasses import dataclass, field
 import inspect
 import json
@@ -115,6 +116,9 @@ _FIRE_AND_FORGET_METHODS = frozenset({
     "set_editor_text",
 })
 
+# The UI handler calls that the current code belongs to. Tasks started by a handler inherit it.
+_ui_calls: ContextVar[tuple[object, ...]] = ContextVar("_ui_calls", default=())
+
 
 class RpcClient:
     """Async RPC client for pi's coding agent.
@@ -132,10 +136,11 @@ class RpcClient:
 
     def __init__(self, options: RpcClientOptions | None = None) -> None:
         self._options = options or RpcClientOptions()
+        self._lifecycle_lock = asyncio.Lock()
         self._channel: StdioChannel | None = None
         self._event_listeners: list[EventListener] = []
         self._ui_handlers: list[ExtensionUIHandler] = []
-        self._ui_tasks: set[asyncio.Task[None]] = set()
+        self._ui_tasks: dict[asyncio.Task[None], object] = {}  # with their entry in _ui_calls
         self._pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
         # Waiters for `agent_settled` (wait_for_idle, collect_events, prompt_and_wait):
         # failed like pending requests when pi exits, a cut-short run never settles.
@@ -150,7 +155,11 @@ class RpcClient:
     # =========================================================================
 
     async def start(self) -> None:
-        """Start the RPC agent process."""
+        """Start the RPC agent process after any previous stop has finished."""
+        async with self._lifecycle_lock:
+            await self._start()
+
+    async def _start(self) -> None:
         if self._channel is not None:
             raise RuntimeError("Client already started")
 
@@ -178,16 +187,27 @@ class RpcClient:
             # Brief wait to detect immediate exit
             await asyncio.sleep(0.1)
         except BaseException:
-            await self.stop()
+            await self._stop()
             raise
         if self._channel.returncode is not None:
             returncode = self._channel.returncode
-            await self.stop()
+            await self._stop()
             msg = f"Agent process exited immediately with code {returncode}. Stderr: {self.stderr}"
             raise RuntimeError(msg)
 
     async def stop(self) -> None:
-        """Stop the RPC agent process."""
+        """Stop the RPC agent process and wait for cleanup."""
+        # _stop waits for cancelled UI handlers, which may call stop() in a finally block,
+        # themselves or in a task they wait for.
+        own_calls = _ui_calls.get()
+        if self._channel is None and any(
+            call in own_calls and not task.done() for task, call in self._ui_tasks.items()
+        ):
+            return
+        async with self._lifecycle_lock:
+            await self._stop()
+
+    async def _stop(self) -> None:
         channel = self._channel
         if channel is None:
             return
@@ -207,8 +227,10 @@ class RpcClient:
                 with contextlib.suppress(asyncio.CancelledError):
                     await reader_task
 
-            # Extension UI handlers still running (a handler may call stop() itself)
-            ui_tasks = [t for t in self._ui_tasks if t is not asyncio.current_task()]
+            # Extension UI handlers still running (a handler may call stop() itself,
+            # or wait for a task that does)
+            own_calls = _ui_calls.get()
+            ui_tasks = [task for task, call in self._ui_tasks.items() if call not in own_calls]
             for task in ui_tasks:
                 task.cancel()
             await asyncio.gather(*ui_tasks, return_exceptions=True)
@@ -244,7 +266,8 @@ class RpcClient:
         input, editor) and fire-and-forget ones (notify, setStatus, setWidget, setTitle,
         set_editor_text). Answer a dialog with `respond_extension_ui()`; the first answer
         wins. A handler may be sync or async (async ones run as tasks, so they can await
-        the user or call other client methods).
+        the user or call other client methods). `stop()` cancels the handlers still running
+        and waits for them, so don't call `start()` while cleaning up after that.
 
         Without a handler, the client answers every dialog at once with a cancellation
         (the extension gets `undefined`, or `false` for confirm) and logs it at info level,
@@ -810,15 +833,18 @@ class RpcClient:
             return
 
         for handler in list(self._ui_handlers):  # handlers may unsubscribe
+            call = object()
+            context = copy_context()
+            context.run(_ui_calls.set, (*_ui_calls.get(), call))
             try:
-                result = handler(request)
+                result = context.run(handler, request)
             except Exception:
                 logger.exception("Extension UI handler error (%s)", request.method)
                 if request.is_dialog:
                     self._spawn_ui_task(self._cancel_ui_request(request.id))
                 continue
             if inspect.isawaitable(result):
-                self._spawn_ui_task(self._run_ui_handler(result, request))
+                self._spawn_ui_task(self._run_ui_handler(result, request), call, context)
 
     async def _run_ui_handler(self, result: Awaitable[None], request: ExtensionUIRequest) -> None:
         try:
@@ -834,10 +860,15 @@ class RpcClient:
         except (RpcError, RuntimeError) as e:  # pi exited, or the client stopped
             logger.debug("Could not cancel extension UI request %s: %s", request_id, e)
 
-    def _spawn_ui_task(self, coro: Awaitable[None]) -> None:
-        task = asyncio.ensure_future(coro)
-        self._ui_tasks.add(task)
-        task.add_done_callback(self._ui_tasks.discard)
+    def _spawn_ui_task(
+        self,
+        coro: Coroutine[Any, Any, None],
+        call: object | None = None,
+        context: Context | None = None,
+    ) -> None:
+        task = asyncio.create_task(coro, context=context)
+        self._ui_tasks[task] = call or object()
+        task.add_done_callback(lambda done: self._ui_tasks.pop(done, None))
 
     async def _send(
         self, command: dict[str, Any], *, timeout: float | Literal["default"] | None = "default"
