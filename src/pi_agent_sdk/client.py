@@ -853,11 +853,6 @@ class RpcClient:
 
         try:
             await self._write(command)
-        except RpcError:
-            self._pending.pop(req_id, None)
-            raise
-
-        try:
             wait = self._options.response_timeout if timeout == "default" else timeout
             return await asyncio.wait_for(fut, timeout=wait)
         except TimeoutError:
