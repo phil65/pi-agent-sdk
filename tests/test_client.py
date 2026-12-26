@@ -310,6 +310,21 @@ async def test_a_command_pi_does_not_read_fails(
         assert not client._pending
 
 
+@pytest.mark.parametrize("wait", [RpcClient.wait_for_idle, RpcClient.collect_events])
+@pytest.mark.parametrize("state", ["new", "stopped", "stopped after exit"])
+async def test_waiting_for_a_run_requires_a_started_client(tmp_path, wait, state: str):
+    client = RpcClient(fake_pi_options(tmp_path))
+    if state != "new":
+        async with client:
+            if state == "stopped after exit":
+                with pytest.raises(RpcError, match="exited unexpectedly"):
+                    await client.prompt_and_wait("/crash", timeout=5)
+
+    with pytest.raises(RuntimeError, match="Client not started"):
+        await wait(client, timeout=0)
+    assert client._exit_error is None
+
+
 async def test_waiting_for_a_run_fails_at_once_when_pi_exits(tmp_path):
     """A run cut short by pi's exit never settles: waiters must not sit out their timeout."""
     async with RpcClient(fake_pi_options(tmp_path)) as client:

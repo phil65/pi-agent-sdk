@@ -191,6 +191,7 @@ class RpcClient:
         if channel is None:
             return
         self._channel = None
+        self._exit_error = None
 
         reader_task = self._reader_task
         self._reader_task = None
@@ -533,8 +534,9 @@ class RpcClient:
         """Wait for the agent to settle (`agent_settled` event).
 
         `agent_end` only ends one low-level run: retries, compaction recovery and
-        queued messages can follow. Call this only while a run is active. Raises
-        `RpcError` at once if pi exits.
+        queued messages can follow. Call this only while a run is active.
+        Raises `RuntimeError` before `start()` or after `stop()`, and `RpcError` at
+        once if pi exits unexpectedly.
         """
         fut: asyncio.Future[None] = asyncio.get_running_loop().create_future()
 
@@ -557,7 +559,8 @@ class RpcClient:
     async def collect_events(self, timeout: float = 60.0) -> list[AgentSessionEvent]:
         """Collect validated events until the agent settles (`agent_settled`).
 
-        Raises `RpcError` at once if pi exits.
+        Raises `RuntimeError` before `start()` or after `stop()`, and `RpcError` at
+        once if pi exits unexpectedly.
         """
         return await self._collect_until_settled(timeout, None)
 
@@ -590,6 +593,8 @@ class RpcClient:
         return events
 
     def _add_settle_waiter(self, fut: asyncio.Future[None]) -> None:
+        if self._channel is None:
+            raise RuntimeError("Client not started")
         if self._exit_error is not None:
             raise RpcError(self._exit_error)
         self._settle_waiters.add(fut)
