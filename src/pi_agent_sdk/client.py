@@ -78,7 +78,7 @@ class RpcClientOptions:
 
     cli_path: str = "pi"
     cwd: str | None = None
-    env: dict[str, str] | None = None
+    env: dict[str, str] | None = field(default=None, repr=False)
     provider: str | None = None
     model: str | None = None
     args: list[str] = field(default_factory=list)
@@ -171,10 +171,14 @@ class RpcClient:
             skip_non_json=True,
             on_skipped=self._on_skipped,
         )
-        # Start background task for reading JSONL frames from stdout
-        self._reader_task = asyncio.create_task(self._read_stdout())
-        # Brief wait to detect immediate exit
-        await asyncio.sleep(0.1)
+        try:
+            # Start background task for reading JSONL frames from stdout
+            self._reader_task = asyncio.create_task(self._read_stdout())
+            # Brief wait to detect immediate exit
+            await asyncio.sleep(0.1)
+        except BaseException:
+            await self.stop()
+            raise
         if self._channel.returncode is not None:
             returncode = self._channel.returncode
             await self.stop()
@@ -319,13 +323,18 @@ class RpcClient:
         extension command only when the command is done (which can include its own
         model calls and dialogs). Wrap the call in `asyncio.timeout()` to bound it.
         """
-        payload: dict[str, Any] = {"type": "prompt", "message": message}
-        if images:
-            payload["images"] = [img.model_dump(by_alias=True) for img in images]
+        payload = self._prompt_payload(message, images)
         if streaming_behavior:
             payload["streamingBehavior"] = streaming_behavior
         resp = await self._send(payload, timeout=None)
         return PromptData.model_validate(self._get_data(resp)).disposition
+
+    @staticmethod
+    def _prompt_payload(message: str, images: list[ImageContent] | None) -> dict[str, Any]:
+        payload: dict[str, Any] = {"type": "prompt", "message": message}
+        if images:
+            payload["images"] = [img.model_dump(by_alias=True) for img in images]
+        return payload
 
     async def steer(
         self, message: str, images: list[ImageContent] | None = None
@@ -553,14 +562,20 @@ class RpcClient:
         return await self._collect_until_settled(timeout, None)
 
     async def _collect_until_settled(
-        self, timeout: float, done: asyncio.Future[None] | None
+        self,
+        timeout: float,
+        done: asyncio.Future[None] | None,
+        is_end: Callable[[list[AgentSessionEvent]], bool] | None = None,
     ) -> list[AgentSessionEvent]:
+        """Collect events until an `agent_settled`, or one for which `is_end(events)` is true."""
         events: list[AgentSessionEvent] = []
         fut = done or asyncio.get_running_loop().create_future()
 
         def _listener(event: AgentSessionEvent) -> None:
             events.append(event)
-            if event.type == "agent_settled" and not fut.done():
+            if event.type != "agent_settled" or fut.done():
+                return
+            if is_end is None or is_end(events):
                 fut.set_result(None)
 
         self._add_settle_waiter(fut)
@@ -602,22 +617,40 @@ class RpcClient:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout
         done: asyncio.Future[None] = loop.create_future()
-        collect_task = asyncio.create_task(self._collect_until_settled(timeout, done))
-        await asyncio.sleep(0)  # subscribe before sending
+        payload = self._prompt_payload(message, images)
+        previous_run = 0  # number of events that belong to it
+
+        def is_end(events: list[AgentSessionEvent]) -> bool:
+            # pi can still be settling an earlier run when it reports that it doesn't stream
+            # anymore. It holds the prompt back then, and answers it after that `agent_settled`.
+            nonlocal previous_run
+            is_answered = "id" in payload and payload["id"] not in self._pending
+            if not is_answered:
+                previous_run = len(events)
+            return is_answered
+
+        collect_task = asyncio.create_task(self._collect_until_settled(timeout, done, is_end))
         try:
+            await asyncio.sleep(0)  # subscribe before sending
             async with asyncio.timeout_at(deadline):
-                disposition = await self.prompt(message, images)
-        except TimeoutError:
-            collect_task.cancel()
-            raise TimeoutError(
-                f"Timeout waiting for response to prompt. Stderr: {self.stderr}"
-            ) from None
-        except BaseException:
-            collect_task.cancel()
+                resp = await self._send(payload, timeout=None)
+            disposition = PromptData.model_validate(self._get_data(resp)).disposition
+        except BaseException as exc:
+            if not collect_task.done():
+                collect_task.cancel()
+            await asyncio.gather(collect_task, return_exceptions=True)
+            if done.done() and not done.cancelled():
+                done.exception()
+            if isinstance(exc, TimeoutError):
+                raise TimeoutError(
+                    f"Timeout waiting for response to prompt. Stderr: {self.stderr}"
+                ) from None
             raise
-        if disposition == "handled" and not done.done():
-            done.set_result(None)
-        return await collect_task
+        if disposition == "handled":  # a run before the response was the extension command's own
+            previous_run = 0
+            if not done.done():
+                done.set_result(None)
+        return (await collect_task)[previous_run:]
 
     # =========================================================================
     # Internal

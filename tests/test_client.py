@@ -1,7 +1,9 @@
 """The client against a fake `pi --mode rpc` speaking the pi 1.9 wire format."""
 
 import asyncio
+import gc
 import json
+import os
 import sys
 import textwrap
 
@@ -135,9 +137,16 @@ for line in sys.stdin:
             out({**reply, "data": {"disposition": "started"}})
             out({"type": "agent_start"})
             sys.exit(4)
+        case "prompt" if cmd["message"] == "/own run":  # an extension command that prompts
+            for event in [*RUN, {"type": "queue_update", "steering": [], "followUp": []}]:
+                out(event)
+            out({**reply, "data": {"disposition": "handled"}})
         case "prompt" if cmd["message"].startswith("/"):
             out({**reply, "data": {"disposition": "handled"}})
         case "prompt":
+            if cmd["message"] == "early":  # held back until the run before has settled
+                out(RUN[-1])
+                out({"type": "compaction_start", "reason": "threshold"})
             out({**reply, "data": {"disposition": "started"}})
             for event in RUN:
                 out(event)
@@ -206,6 +215,17 @@ async def test_prompt_and_wait_waits_for_agent_settled(client: RpcClient):
 
 async def test_prompt_and_wait_returns_when_prompt_is_handled(client: RpcClient):
     assert await client.prompt_and_wait("/compact", timeout=5) == []
+
+
+async def test_prompt_and_wait_ignores_the_end_of_the_run_before(client: RpcClient):
+    """The prompt can arrive after pi stopped streaming, but before its `agent_settled`."""
+    events = await client.prompt_and_wait("early", timeout=5)
+    assert [e.type for e in events] == ["compaction_start", *(e["type"] for e in RUN)]
+
+
+async def test_prompt_and_wait_returns_the_run_of_an_extension_command(client: RpcClient):
+    events = await client.prompt_and_wait("/own run", timeout=5)
+    assert [e.type for e in events] == [*(e["type"] for e in RUN), "queue_update"]
 
 
 async def test_dispositions(client: RpcClient):
@@ -670,3 +690,59 @@ async def test_unparsable_response_for_pending_request_fails_promptly(
     assert "Failed to parse response for req_1" in caplog.text
     with pytest.raises(RpcError, match="Failed to parse response for req_1"):
         await fut
+
+
+def test_options_repr_hides_env():
+    """API keys passed in ``env`` must not leak into ``repr(RpcClientOptions)``."""
+    options = RpcClientOptions(env={"ANTHROPIC_API_KEY": "sk-ant-secret"})
+    rendered = repr(options)
+    assert "sk-ant-secret" not in rendered
+    assert "ANTHROPIC_API_KEY" not in rendered
+
+
+async def test_cancelling_start_stops_the_spawned_process(tmp_path):
+    """Cancelling ``start()`` during its startup check must not leave pi running."""
+    pidfile = tmp_path / "pid"
+    script = tmp_path / "sleeper"
+    script.write_text(
+        f"#!{sys.executable}\n"
+        "import os, sys\n"
+        "open(os.environ['PIDFILE'], 'w').write(str(os.getpid()))\n"
+        "sys.stdin.read()\n"
+    )
+    script.chmod(0o755)
+    client = RpcClient(RpcClientOptions(cli_path=str(script), env={"PIDFILE": str(pidfile)}))
+
+    task = asyncio.create_task(client.start())
+    while not (pidfile.exists() and pidfile.read_text()):
+        await asyncio.sleep(0.005)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    pid = int(pidfile.read_text())
+    assert client._channel is None
+    assert client._reader_task is None
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
+
+    # Client can be started again cleanly after a cancelled start().
+    await client.start()
+    await client.stop()
+
+
+async def test_prompt_and_wait_does_not_leak_future_exception_on_early_exit(client: RpcClient):
+    """Exiting before answering ``prompt_and_wait()`` must not log an unretrieved future."""
+    loop = asyncio.get_running_loop()
+    loop_errors: list[dict[str, object]] = []
+    previous_handler = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _loop, context: loop_errors.append(context))
+    try:
+        with pytest.raises(RpcError, match="exited unexpectedly"):
+            await client.prompt_and_wait("/crash", timeout=5)
+        await asyncio.sleep(0.05)
+        gc.collect()
+        await asyncio.sleep(0)
+    finally:
+        loop.set_exception_handler(previous_handler)
+    assert loop_errors == []

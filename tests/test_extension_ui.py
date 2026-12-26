@@ -133,6 +133,21 @@ async def test_a_handler_gets_typed_requests_and_answers_in_pi_format(client: Rp
     ]
 
 
+@pytest.mark.parametrize("timeout", [1500, 1500.5])
+async def test_a_dialog_can_have_any_number_as_timeout(client: RpcClient, log_path, timeout: float):
+    """Extensions calculate it: `{ timeout: remaining / 2 }`."""
+    seen: list[ExtensionUIRequest] = []
+
+    async def answer(request: ExtensionUIRequest) -> None:
+        seen.append(request)
+        await client.respond_extension_ui(request.id, value="Allow")
+
+    client.on_extension_ui_request(answer)
+    await run_extension(client, {**SELECT, "timeout": timeout})
+    assert [repr(r.timeout) for r in seen] == [repr(timeout)]
+    assert answers(log_path) == [{"type": "extension_ui_response", "id": "u1", "value": "Allow"}]
+
+
 async def test_without_a_handler_dialogs_are_cancelled_at_once(
     client: RpcClient, log_path, caplog: pytest.LogCaptureFixture
 ):

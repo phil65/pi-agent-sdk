@@ -1667,7 +1667,7 @@ class ExtensionUIRequest(PiBaseModel):
     options: list[str] | None = None
     placeholder: str | None = None
     prefill: str | None = None
-    timeout: int | None = None
+    timeout: int | float | None = None  # milliseconds, any number that the extension gives
     notify_type: Literal["info", "warning", "error"] | None = None
     status_key: str | None = None
     status_text: str | None = None
