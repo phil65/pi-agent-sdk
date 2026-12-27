@@ -16,7 +16,11 @@ from dataclasses import dataclass, field
 import inspect
 import json
 import logging
+import os
+from pathlib import Path
 import re
+import shutil
+import sys
 from typing import TYPE_CHECKING, Any, Literal, Self, overload
 
 import anyenv
@@ -56,6 +60,8 @@ from pi_agent_sdk.models import (
 
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from pi_agent_sdk.models import (
         AgentMessage,
         ImageContent,
@@ -77,7 +83,8 @@ class RpcError(Exception):
 class RpcClientOptions:
     """Configuration for the RPC client."""
 
-    cli_path: str = "pi"
+    cli_path: str | Sequence[str] = "pi"
+    """Executable or command prefix used to start pi (e.g. `"pi"` or `["node", "cli.js"]`)."""
     cwd: str | None = None
     env: dict[str, str] | None = field(default=None, repr=False)
     provider: str | None = None
@@ -105,6 +112,16 @@ _MAX_RECORD_BYTES = 512 * 1024 * 1024
 
 _LONE_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
 _PENDING_ID_RE = re.compile(rb'"id"\s*:\s*"([^"]+)"')
+_NPM_PROG_NODE_RE = re.compile(
+    r'SET\s+"?_prog=(?:(?:%dp0%|%~dp0)[\\/]?)?node(?:\.exe)?"?',
+    re.IGNORECASE,
+)
+_NPM_CMD_SHIM_RE = re.compile(
+    r'(?P<prog>"%_prog%"|"(?:%dp0%|%~dp0)[\\/]?node\.exe"|"node(?:\.exe)?"|\bnode(?:\.exe)?)\s+'
+    r"(?P<flags>(?:--?[A-Za-z0-9_./:=-]+\s+)*)"
+    r'"(?:%dp0%|%~dp0)[\\/]?(?P<target>[^"]+)"\s+%\*',
+    re.IGNORECASE,
+)
 
 # Fire-and-forget methods: everything else (including methods these models don't know yet)
 # gets a cancel response when nobody answers it, so pi never waits for it.
@@ -163,7 +180,11 @@ class RpcClient:
         if self._channel is not None:
             raise RuntimeError("Client already started")
 
-        cmd_args = [self._options.cli_path, "--mode", "rpc"]
+        cmd_args = [
+            *_resolve_cli_command(self._options.cli_path, self._options.env),
+            "--mode",
+            "rpc",
+        ]
         if self._options.provider:
             cmd_args.extend(["--provider", self._options.provider])
         if self._options.model:
@@ -920,6 +941,79 @@ class RpcClient:
         if not response.get("success"):
             raise RpcError(response.get("error", "Unknown RPC error"))
         return response.get("data") or {}
+
+
+def _env_path(env: dict[str, str] | None) -> str | None:
+    """Return the `PATH` override from `env` (case-insensitively), or `None`."""
+    if env is not None:
+        for key, value in env.items():
+            if key.upper() == "PATH":
+                return value
+    return None
+
+
+def _resolve_npm_cmd_shim(shim_path: Path, *, search_path: str | None = None) -> list[str] | None:
+    """Resolve an npm/pnpm/yarn `.cmd` shim to `[node, *flags, script]` to avoid `cmd.exe`."""
+    try:
+        text = shim_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return None
+    match = _NPM_CMD_SHIM_RE.search(text)
+    if match is None:
+        return None
+    if match.group("prog").lower() == '"%_prog%"' and _NPM_PROG_NODE_RE.search(text) is None:
+        return None
+    rel_parts = [part for part in re.split(r"[\\/]+", match.group("target")) if part]
+    script_path = Path(os.path.normpath(shim_path.parent.joinpath(*rel_parts)))
+    if not script_path.is_file():
+        return None
+    bundled_node = shim_path.parent / "node.exe"
+    node = (
+        str(bundled_node)
+        if bundled_node.is_file()
+        else (shutil.which("node", path=search_path) or "node")
+    )
+    flags = match.group("flags").split()
+    return [node, *flags, str(script_path)]
+
+
+def _resolve_cli_command(
+    cli_path: str | Sequence[str],
+    env: dict[str, str] | None = None,
+    *,
+    is_windows: bool | None = None,
+) -> list[str]:
+    """Normalize `cli_path` into a command prefix, unwrapping Windows npm `.cmd` shims."""
+    if isinstance(cli_path, str):
+        if not cli_path:
+            msg = "cli_path must not be empty"
+            raise ValueError(msg)
+        cmd = [cli_path]
+    else:
+        cmd = list(cli_path)
+        if not cmd or not cmd[0]:
+            msg = "cli_path must not be empty"
+            raise ValueError(msg)
+
+    if is_windows is None:
+        is_windows = sys.platform == "win32"
+    if not is_windows:
+        return cmd
+
+    program = cmd[0]
+    search_path = _env_path(env)
+    if program.lower().endswith(".cmd") and Path(program).is_file():
+        resolved: str | None = program
+    else:
+        resolved = shutil.which(program, path=search_path)
+
+    if resolved is not None and resolved.lower().endswith(".cmd"):
+        unwrapped = _resolve_npm_cmd_shim(Path(resolved), search_path=search_path)
+        if unwrapped is not None:
+            return [*unwrapped, *cmd[1:]]
+        return [resolved, *cmd[1:]]
+
+    return cmd
 
 
 def _replace_lone_surrogates(root: dict[str, Any]) -> dict[str, Any]:
