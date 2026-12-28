@@ -1,0 +1,12 @@
+#:schema https://raw.githubusercontent.com/phil65/repodeck/main/schema/repodeck.schema.json
+schema_version = 1
+
+[[watch]]
+name = "pi RPC mode"
+type = "github-release"
+repo = "earendil-works/pi"
+prefix = "v"
+pin = "v1.9.0"
+notes = "Last synced 2026-12-10, incl. a live run."
+playbook = "AGENTS.md#syncing-with-upstream"
+code = ["src/pi_agent_sdk/models.py", "src/pi_agent_sdk/client.py"]
