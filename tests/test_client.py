@@ -284,6 +284,40 @@ async def test_prompt_outlasts_the_response_timeout(tmp_path):
             await client.prompt_and_wait("/slow", timeout=0.1)
 
 
+@pytest.mark.parametrize("wait_for_run", [False, True])
+async def test_a_large_prompt_waits_for_pi_to_read_stdin(tmp_path, *, wait_for_run: bool):
+    """A slow startup must not fail a prompt that is already queued for delivery."""
+    script = tmp_path / "slow_pi.py"
+    ready = tmp_path / "ready"
+    script.write_text(
+        textwrap.dedent("""\
+            import json, sys, time
+            from pathlib import Path
+
+            while not Path("ready").exists():
+                time.sleep(0.01)
+            for line in sys.stdin:
+                request = json.loads(line)
+                print(json.dumps({
+                    "id": request["id"], "type": "response", "command": "prompt",
+                    "success": True, "data": {"disposition": "handled"},
+                }), flush=True)
+            """),
+    )
+    options = RpcClientOptions(cli_path=[sys.executable, str(script)], cwd=str(tmp_path))
+    # The payload exceeds the pipe buffer. Keep stdin unread past stdiorpc's 5 s flush timeout.
+    async with RpcClient(options) as client:
+        release = asyncio.get_running_loop().call_later(6, ready.touch)
+        try:
+            async with asyncio.timeout(15):
+                if wait_for_run:
+                    assert await client.prompt_and_wait("x" * (2**20), timeout=12) == []
+                else:
+                    assert await client.prompt("x" * (2**20)) == "handled"
+        finally:
+            release.cancel()
+
+
 async def test_a_prompt_fails_at_once_when_pi_exits(client: RpcClient):
     with pytest.raises(RpcError, match="exited unexpectedly"):
         async with asyncio.timeout(5):

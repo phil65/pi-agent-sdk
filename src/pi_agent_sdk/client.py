@@ -928,7 +928,9 @@ class RpcClient:
             raise RuntimeError(msg)
         payload = json.dumps(record, separators=(",", ":")).encode("utf-8")
         try:
-            await channel.send(payload, flush=True)
+            # A prompt's response confirms delivery. A flush timeout leaves the prompt
+            # queued, so reporting it as failed would make a retry send it twice.
+            await channel.send(payload, flush=record.get("type") != "prompt")
         except ChannelClosedError as exc:
             raise RpcError(f"Channel closed while sending {record.get('type')}: {exc}") from exc
         except TimeoutError as exc:
