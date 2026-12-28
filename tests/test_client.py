@@ -349,6 +349,78 @@ async def test_a_command_pi_does_not_read_fails(
         assert not client._pending
 
 
+async def test_a_prompt_fails_at_once_when_pi_has_closed_its_stdin(tmp_path):
+    """No response can follow: without the error of the write the prompt waits forever."""
+    script = tmp_path / "deaf_pi.py"
+    script.write_text("import os, time\nos.close(0)\ntime.sleep(60)\n")
+    async with RpcClient(RpcClientOptions(cli_path=[sys.executable, str(script)])) as client:
+        async with asyncio.timeout(10):
+            # The first one can still fit into the pipe while pi starts
+            with pytest.raises(RpcError, match="Channel closed while sending prompt"):
+                await client.prompt("x" * 2**20)
+            with pytest.raises(RpcError, match="Channel closed while sending prompt"):
+                await client.prompt("hi")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a child does not inherit stdin there")
+async def test_a_prompt_fails_when_pi_exits_and_its_child_keeps_stdin_open(tmp_path, caplog):
+    """The pipe never breaks then, so the write goes on forever."""
+    script = tmp_path / "dying_pi.py"
+    script.write_text(
+        textwrap.dedent("""\
+            import subprocess, sys, time
+
+            child = "import time; time.sleep(6)"
+            out = subprocess.DEVNULL
+            subprocess.Popen(
+                [sys.executable, "-c", child], stdout=out, stderr=out, start_new_session=True
+            )
+            time.sleep(0.3)
+            sys.exit(3)
+            """),
+    )
+    async with RpcClient(RpcClientOptions(cli_path=[sys.executable, str(script)])) as client:
+        async with asyncio.timeout(5):
+            with pytest.raises(RpcError, match=r"exited unexpectedly \(code=3\)"):
+                await client.prompt("x" * 2**20)
+        gc.collect()
+    assert "never retrieved" not in caplog.text
+
+
+async def test_every_command_waits_until_pi_reads_it(tmp_path, monkeypatch: pytest.MonkeyPatch):
+    """Commands behind a large record are queued with it: a timed-out flush is no failure."""
+    script = tmp_path / "slow_pi.py"
+    script.write_text(
+        textwrap.dedent("""\
+            import json, sys, time
+
+            time.sleep(1.5)
+            for line in sys.stdin:
+                request = json.loads(line)
+                print(json.dumps({
+                    "id": request["id"], "type": "response", "command": request["type"],
+                    "success": True,
+                    "data": {"disposition": "handled"} if request["type"] == "steer" else {},
+                }), flush=True)
+            """),
+    )
+    options = RpcClientOptions(cli_path=[sys.executable, str(script)], response_timeout=20)
+    async with RpcClient(options) as client:
+        channel = client._channel
+        assert channel is not None
+        flush = channel.flush
+
+        async def flush_impatiently(timeout: float = 5.0) -> None:
+            await flush(timeout=timeout / 50)  # stdiorpc's 5 s are 0.1 s here
+
+        monkeypatch.setattr(channel, "flush", flush_impatiently)
+        async with asyncio.timeout(15):
+            results = await asyncio.gather(
+                client.steer("x" * 2**20), client.new_session(), client.abort()
+            )
+        assert results == ["handled", False, None]
+
+
 @pytest.mark.parametrize("wait", [RpcClient.wait_for_idle, RpcClient.collect_events])
 @pytest.mark.parametrize("state", ["new", "stopped", "stopped after exit"])
 async def test_waiting_for_a_run_requires_a_started_client(tmp_path, wait, state: str):

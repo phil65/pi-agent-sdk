@@ -110,6 +110,10 @@ ExtensionUIHandler = Callable[[ExtensionUIRequest], Awaitable[None] | None]
 # response leaves its command waiting.
 _MAX_RECORD_BYTES = 512 * 1024 * 1024
 
+# stdiorpc has no "wait as long as it takes" for a flush. The response timeout or the caller's
+# own one ends the wait of a command, and so does the end of pi's process or stdin.
+_NO_FLUSH_TIMEOUT = 10 * 365 * 24 * 3600.0
+
 _LONE_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
 _PENDING_ID_RE = re.compile(rb'"id"\s*:\s*"([^"]+)"')
 _NPM_PROG_NODE_RE = re.compile(
@@ -909,32 +913,41 @@ class RpcClient:
         fut: asyncio.Future[dict[str, Any]] = loop.create_future()
         self._pending[req_id] = fut
 
+        wait = self._options.response_timeout if timeout == "default" else timeout
+        # A record that couldn't be flushed stays queued: pi still runs the command, so a flush
+        # timeout of its own would make a retry run it twice.
+        write = asyncio.create_task(self._write(command, flush_timeout=_NO_FLUSH_TIMEOUT))
+        for waiter in (write, fut):  # if pi exits both fail, and one of the errors is enough
+            waiter.add_done_callback(lambda f: f.cancelled() or f.exception())
         try:
-            await self._write(command)
-            wait = self._options.response_timeout if timeout == "default" else timeout
-            return await asyncio.wait_for(fut, timeout=wait)
+            async with asyncio.timeout(wait):
+                # Not one after the other: a process that pi started can keep the pipe open
+                # when pi has exited, and then the write never ends.
+                await asyncio.wait((write, fut), return_when=asyncio.FIRST_COMPLETED)
+                if not fut.done():
+                    await write
+                return await fut
         except TimeoutError:
             raise TimeoutError(
                 f"Timeout waiting for response to {command.get('type')}. Stderr: {self.stderr}"
             ) from None
         finally:
             self._pending.pop(req_id, None)
+            write.cancel()
 
-    async def _write(self, record: dict[str, Any]) -> None:
-        """Write one record to pi's stdin."""
+    async def _write(self, record: dict[str, Any], *, flush_timeout: float = 5.0) -> None:
+        """Write one record to pi's stdin. The flush reports a write that failed."""
         channel = self._channel
         if channel is None:
             msg = "Client not started"
             raise RuntimeError(msg)
         payload = json.dumps(record, separators=(",", ":")).encode("utf-8")
         try:
-            # A prompt's response confirms delivery. A flush timeout leaves the prompt
-            # queued, so reporting it as failed would make a retry send it twice.
-            await channel.send(payload, flush=record.get("type") != "prompt")
+            await channel.send(payload, flush=True, timeout=flush_timeout)
         except ChannelClosedError as exc:
             raise RpcError(f"Channel closed while sending {record.get('type')}: {exc}") from exc
         except TimeoutError as exc:
-            # pi reads nothing for 5 seconds. Up to stdiorpc 0.2.0 a ChannelClosedError, too.
+            # pi reads nothing for `flush_timeout`. Up to stdiorpc 0.2.0 a ChannelClosedError, too.
             raise RpcError(f"Timeout while sending {record.get('type')}: {exc}") from exc
 
     @staticmethod
